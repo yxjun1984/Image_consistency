@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>生图Demo2 - 电商产品图生成</title>
+    <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>🛍️ 生图Demo2</h1>
+            <p class="subtitle">电商产品图片编辑生成工具 · 基于 AI 的产品锚定生成</p>
+        </header>
+
+        <main>
+            <section class="upload-section">
+                <h2>上传产品图片</h2>
+                <p class="hint">上传 1-5 张不同角度的产品照片（正面 / 45° / 细节 / 背面 / 场景）</p>
+
+                <div class="drop-zone" id="dropZone">
+                    <div class="drop-zone-content">
+                        <span class="drop-icon">📸</span>
+                        <p>拖拽图片到这里，或点击选择文件</p>
+                        <p class="small">支持 JPG、PNG、WebP，单文件不超过 20MB</p>
+                    </div>
+                    <input type="file" id="fileInput" accept="image/jpeg,image/png,image/webp" multiple hidden>
+                </div>
+
+                <div class="preview-grid" id="previewGrid"></div>
+
+                <button class="btn btn-primary" id="analyzeBtn" disabled>
+                    🔍 开始分析
+                </button>
+            </section>
+
+            <section class="status-section" id="statusSection" style="display:none;">
+                <h2>分析进度</h2>
+                <div class="progress-bar">
+                    <div class="progress-fill" id="progressFill"></div>
+                </div>
+                <p class="status-text" id="statusText">正在分析产品...</p>
+            </section>
+        </main>
+    </div>
+
+    <script src="/static/js/app.js"></script>
+</body>
+</html>

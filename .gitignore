@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Environment
+.env
+*.env.local
+.venv/
+venv/
+
+# Storage runtime data
+storage/uploads/
+storage/masks/
+storage/controls/
+storage/outputs/
+storage/reports/
+storage/*/
+
+# Test/runtime cache
+.pytest_cache/
+.pytest-tmp/
+*.log
+.brooks-lint-history.json
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# PyTorch models (downloaded on first run)
+~/.cache/torch/
+~/.cache/huggingface/

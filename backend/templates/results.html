@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>生成结果 - 生图Demo2</title>
+    <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>🛍️ 生成结果</h1>
+            <a href="/" class="back-link">← 新建生成</a>
+        </header>
+
+        <main>
+            <div id="loadingState">
+                <p>正在加载结果...</p>
+            </div>
+
+            <div id="resultContent" style="display:none;">
+                <section class="card result-compare">
+                    <h2>生成效果</h2>
+                    <div class="compare-container">
+                        <div class="compare-item">
+                            <h3>原始图片</h3>
+                            <img id="originalImage" src="" alt="Original">
+                        </div>
+                        <div class="compare-item">
+                            <h3>生成图片</h3>
+                            <img id="generatedImage" src="" alt="Generated">
+                        </div>
+                    </div>
+                    <div class="heatmap-container" id="heatmapContainer" style="display:none;">
+                        <h3>差异热力图</h3>
+                        <img id="heatmapImage" src="" alt="Diff Heatmap">
+                    </div>
+                </section>
+
+                <section class="card">
+                    <h2>一致性验证</h2>
+                    <div id="metricsContainer"></div>
+                    <div class="verdict" id="verdictBadge"></div>
+                </section>
+
+                <section class="card">
+                    <h2>生成 Prompt</h2>
+                    <pre id="promptDisplay"></pre>
+                </section>
+
+                <section class="card">
+                    <h2>Generation Trace</h2>
+                    <div id="traceContainer"></div>
+                </section>
+
+                <div class="actions">
+                    <a class="btn btn-primary" id="downloadBtn" download="output.png">⬇️ 下载图片</a>
+                    <a href="/" class="btn btn-secondary">🔄 重新生成</a>
+                </div>
+            </div>
+
+            <div id="errorState" style="display:none;">
+                <h2>生成失败</h2>
+                <p id="errorMessage"></p>
+                <a href="/" class="btn btn-secondary">← 返回重试</a>
+            </div>
+        </main>
+    </div>
+
+    <script>
+        const JOB_ID = "{{ job_id }}";
+    </script>
+    <script src="/static/js/app.js"></script>
+</body>
+</html>

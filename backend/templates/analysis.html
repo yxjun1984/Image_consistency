@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>分析结果 - 生图Demo2</title>
+    <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>🛍️ 产品分析结果</h1>
+            <a href="/" class="back-link">← 重新上传</a>
+        </header>
+
+        <main>
+            <div id="loadingState">
+                <p>正在加载分析结果...</p>
+                <div class="progress-bar">
+                    <div class="progress-fill" id="progressFill"></div>
+                </div>
+            </div>
+
+            <div id="analysisContent" style="display:none;">
+                <section class="card">
+                    <h2>产品档案</h2>
+                    <div class="info-grid" id="productInfo"></div>
+                </section>
+
+                <section class="card">
+                    <h2>视觉特征</h2>
+                    <div class="info-grid" id="visualFeatures"></div>
+                </section>
+
+                <section class="card">
+                    <h2>卖点</h2>
+                    <ul id="sellingPoints"></ul>
+                </section>
+
+                <section class="card">
+                    <h2>Object Inventory</h2>
+                    <ul id="detectedObjects"></ul>
+                </section>
+
+                <section class="card">
+                    <h2>Multi-Image Relationships</h2>
+                    <ul id="imageRelationships"></ul>
+                </section>
+
+                <section class="card">
+                    <h2>推荐场景</h2>
+                    <div class="scene-grid" id="sceneGrid"></div>
+                </section>
+
+                <section class="card">
+                    <h2>生成参数</h2>
+                    <div class="form-group">
+                        <label>模板类型</label>
+                        <select id="templateType">
+                            <option value="scene">场景图</option>
+                            <option value="white_bg">白底主图</option>
+                            <option value="lifestyle">生活方式图</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group">
+                        <label>Generation Mode</label>
+                        <select id="generationMode">
+                            <option value="strict_diffusion">Strict Diffusion Pixel Lock</option>
+                            <option value="composite">Composite Physical Background</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group">
+                        <label>Product Confidence Threshold</label>
+                        <input id="confidenceThreshold" type="number" min="0" max="1" step="0.01" value="0.98">
+                    </div>
+
+                    <div class="form-group">
+                        <label>场景模板</label>
+                        <select id="sceneSelect"></select>
+                    </div>
+
+                    <div class="form-group">
+                        <label>平台规格</label>
+                        <select id="platformSelect"></select>
+                    </div>
+
+                    <div class="form-group">
+                        <label>风格/氛围补充</label>
+                        <textarea id="stylePrompt" rows="3" maxlength="300" placeholder="例如：高级品牌质感、自然晨光、运动动感、极简冷调。只影响背景、光照和构图。"></textarea>
+                    </div>
+
+                    <button class="btn btn-primary" id="generateBtn">
+                        🚀 开始生成
+                    </button>
+                </section>
+            </div>
+
+            <div id="generatingState" style="display:none;">
+                <h2>正在生成...</h2>
+                <div class="progress-bar">
+                    <div class="progress-fill" id="genProgressFill"></div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <script>
+        const JOB_ID = "{{ job_id }}";
+    </script>
+    <script src="/static/js/app.js"></script>
+</body>
+</html>

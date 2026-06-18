@@ -1,0 +1,80 @@
+"""Application configuration via environment variables."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic_settings import BaseSettings
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from .env file."""
+
+    # Dashscope VLM
+    dashscope_api_key: str = ""
+    dashscope_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    vlm_model_name: str = "qwen3.6-35b-a3b"
+
+    # Mouxihub Image Generation (gpt-image-2 proxy)
+    mouxihub_api_key: str = ""
+    mouxihub_base_url: str = "https://apicn.mouxihub.com"
+    gen_model_name: str = "gpt-image-2"
+
+    # Physical-grade model pipeline.
+    #
+    # When physical_pipeline_required is true, analysis/generation uses real
+    # model services for SAM2/GroundingDINO segmentation, control-map
+    # preprocessing, and IP-Adapter + ControlNet + masked diffusion generation.
+    # Missing services fail the job instead of falling back to lightweight local
+    # approximations.
+    physical_pipeline_required: bool = True
+    segmentation_backend: str = "physical"  # "rembg" or "physical"
+    control_backend: str = "physical"  # "local" or "physical"
+    generation_backend: str = "physical"  # "mouxihub" or "physical"
+    physical_pipeline_base_url: str = ""
+    physical_pipeline_api_key: str = ""
+    physical_pipeline_timeout_s: float = 300.0
+    physical_segment_endpoint: str = "/v1/product/segment"
+    physical_controls_endpoint: str = "/v1/product/controls"
+    physical_generate_endpoint: str = "/v1/product/generate"
+    physical_segmenter_model: str = "sam2-grounding-dino"
+    physical_depth_model: str = "zoedepth"
+    physical_normal_model: str = "dsine"
+    physical_generation_model: str = "sdxl-controlnet-ipadapter-inpaint"
+    strict_diffusion_model_id: str = "diffusers/stable-diffusion-xl-1.0-inpainting-0.1"
+    strict_diffusion_device: str = "cuda"
+    strict_diffusion_steps: int = 30
+    strict_diffusion_guidance: float = 6.0
+    strict_ip_adapter_path: str = ""
+    strict_controlnet_canny: str = ""
+    strict_controlnet_depth: str = ""
+    strict_controlnet_normal: str = ""
+    raw_product_confidence_threshold: float = 0.15
+    raw_generation_max_retries: int = 1
+    final_generation_max_retries: int = 1
+    scene_generation_max_retries: int = 1
+
+    # Local model cache. Keep DINOv2 local to avoid runtime Hugging Face HEAD
+    # retries during analysis and verification.
+    dinov2_model_name: str = "facebook/dinov2-base"
+    dinov2_local_dir: str = "./storage/models/dinov2-base"
+    dinov2_local_files_only: bool = True
+
+    # Storage (relative paths are resolved to absolute at init)
+    storage_dir: str = "./storage"
+    upload_max_files: int = 5
+    max_image_size_mb: int = 20
+
+    # Server
+    host: str = "0.0.0.0"
+    port: int = 8000
+
+    model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
+
+
+settings = Settings()
+
+# Resolve storage_dir to absolute path at import time
+# This ensures OpenCV and other C-libraries can find files regardless of CWD
+settings.storage_dir = str(Path(settings.storage_dir).resolve())
+settings.dinov2_local_dir = str(Path(settings.dinov2_local_dir).resolve())
