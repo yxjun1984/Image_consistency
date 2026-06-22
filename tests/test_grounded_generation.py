@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 from pathlib import Path
 
@@ -25,11 +26,14 @@ from backend.models.product import (
 from backend.models.verification import SceneVerificationResult
 from backend.services.compositor import Compositor
 from backend.services.gen_client import GenerationClient
+from backend.services.generation_payload import GenerationPayload, GenerationPayloadBuilder
+from backend.services.generation_router import GenerationBackendRouter
 from backend.services.orchestrator import JobOrchestrator
 from backend.services.physical_pipeline import PhysicalPipelineConfigurationError
 from backend.services.product_profile import parse_product_profile
 from backend.services.prompt_builder import PromptBuilder
 from backend.services.prompt_intent import PromptIntentParser
+from backend.services.reference_assets import ReferenceAssetBuilder
 from backend.services.scene_verifier import SceneVerifier
 from backend.services.segmenter import Segmenter
 
@@ -269,8 +273,53 @@ def test_prompt_style_is_scoped_to_scene_and_corrections_apply() -> None:
     assert "Generate the environment/background only" not in prompt
     assert "exactly one product instance" in prompt
     assert "product-like objects" in prompt
-    assert "Canny Edge ControlNet, weight=1.0" in prompt
+    assert "Composite generation protocol" in prompt
+    assert "product cutout layer" in prompt
+    assert "Canny Edge ControlNet, weight=1.0" not in prompt
     assert prompt.index("# LAYER 3: SCENE CONTEXT") < prompt.index("# USER PROMPT INTENT")
+
+
+def test_prompt_for_nail_trimming_requires_visible_handheld_clipper_action() -> None:
+    prompt = PromptBuilder().assemble(
+        "scene",
+        ProductProfile(product_type="manicure set"),
+        style_prompt="妈妈用指甲剪给宝宝剪指甲，场景温馨和谐",
+        strategy="scene_composite",
+    )
+
+    assert "Required subjects: Mom, Baby" in prompt
+    assert "Required actions: Trimming nails" in prompt
+    assert "Nail-trimming action requirement" in prompt
+    assert "mother is holding a nail clipper" in prompt
+    assert "baby's fingernail or toenail" in prompt
+    assert "scene must not merely show nail tools displayed on a table" in prompt
+    assert "one matching existing component may appear" in prompt
+
+
+def test_storage_prompt_allows_capacity_scene_without_misclassifying_shoe_rack() -> None:
+    prompt = PromptBuilder().assemble(
+        "scene",
+        ProductProfile(
+            product_type="Home Organization",
+            sub_category="Adjustable Shoe Rack",
+        ),
+        style_prompt=(
+            "鞋柜里满是Adjustable Shoe Rack，鞋子摆放有序，"
+            "第一层是一只皮鞋，第二层是另一只皮鞋，两只皮鞋形成完整一双"
+        ),
+        strategy="scene_composite",
+    )
+
+    assert "Detected lock family: storage / organizer" in prompt
+    assert "Do not treat the product as the item it stores" in prompt
+    assert "Detected lock family: footwear" not in prompt
+    assert "Scene requirements:" in prompt
+    assert "actual shoe cabinet or closet environment" in prompt
+    assert "Include leather shoes" in prompt
+    assert "one complete pair" in prompt
+    assert "Product multiplicity allowed: true" in prompt
+    assert "multiple same-product instances" in prompt
+    assert "single studio product shot" in prompt
 
 
 def test_product_lock_meta_prompt_specializes_for_varied_product_types() -> None:
@@ -493,6 +542,14 @@ def test_free_prompt_intent_parser_handles_real_prompt_matrix() -> None:
             "lifestyle",
             [],
         ),
+        (
+            "妈妈用指甲剪给宝宝修剪指甲，温馨家居场景",
+            ["Mom", "Baby"],
+            ["Trimming nails"],
+            "home lifestyle",
+            "warm",
+            [],
+        ),
     ]
 
     for raw_prompt, subjects, actions, setting, style, forbidden in cases:
@@ -507,6 +564,23 @@ def test_free_prompt_intent_parser_handles_real_prompt_matrix() -> None:
             assert style in intent.style, raw_prompt
         for forbidden_item in forbidden:
             assert forbidden_item in intent.forbidden, raw_prompt
+
+
+def test_free_prompt_intent_parser_handles_storage_capacity_requirements() -> None:
+    intent = PromptIntentParser.parse(
+        "鞋柜里满是Adjustable Shoe Rack，鞋子摆放有序，"
+        "第一层是一只皮鞋，第二层是另一只皮鞋，两只皮鞋形成完整一双"
+    )
+
+    assert "organized shoe cabinet / closet" in intent.setting
+    assert "full cabinet storage display" in intent.composition
+    assert "paired shoes display" in intent.composition
+    assert intent.allows_product_multiplicity is True
+    assert any("actual shoe cabinet" in item for item in intent.scene_requirements)
+    assert any("multiple visible rack positions" in item for item in intent.scene_requirements)
+    assert any("leather shoes" in item for item in intent.scene_requirements)
+    assert any("one complete pair" in item for item in intent.scene_requirements)
+    assert any("orderly" in item for item in intent.scene_requirements)
 
 
 def test_prompt_builder_uses_structured_intent_matrix() -> None:
@@ -537,8 +611,13 @@ def test_prompt_builder_uses_structured_intent_matrix() -> None:
         assert "Generate the environment/background only" not in prompt
 
 
-def test_white_bg_generation_does_not_call_generation_client(tmp_path: Path, monkeypatch) -> None:
+def test_white_bg_compatibility_param_still_uses_product_consistency_generation(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
     image_path, mask_path = _make_product(tmp_path)
+    contact_sheet_path = tmp_path / "reference_contact_sheet.jpg"
+    Image.open(image_path).save(contact_sheet_path)
     monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
 
     orchestrator = JobOrchestrator()
@@ -549,11 +628,16 @@ def test_white_bg_generation_does_not_call_generation_client(tmp_path: Path, mon
         status=JobStatus.ANALYZED,
         product_profile=ProductProfile(product_type="shoe"),
         mask_paths={"product": mask_path},
+        reference_contact_sheet_path=str(contact_sheet_path),
+        product_cutout_paths=[image_path],
     )
 
-    class FailingGenClient:
+    captured: dict = {}
+
+    class CapturingGenClient:
         async def generate(self, *args, **kwargs):
-            raise AssertionError("white_bg must not call image generation")
+            captured.update(kwargs)
+            return _png_bytes((30, 30, 30))
 
     class PassingVerifier:
         def verify(self, *args, **kwargs):
@@ -563,9 +647,11 @@ def test_white_bg_generation_does_not_call_generation_client(tmp_path: Path, mon
                 passed=True,
                 metrics=[MetricResult("ssim", 1.0, 0.95, True)],
                 unaltered_percentage=100.0,
+                confidence_score=1.0,
+                confidence_threshold=0.98,
             )
 
-    orchestrator._gen_client = FailingGenClient()  # type: ignore[assignment]
+    orchestrator._gen_client = CapturingGenClient()  # type: ignore[assignment]
     orchestrator._verifier = PassingVerifier()  # type: ignore[assignment]
 
     asyncio.run(
@@ -580,8 +666,12 @@ def test_white_bg_generation_does_not_call_generation_client(tmp_path: Path, mon
     )
 
     assert job.status == JobStatus.COMPLETED
-    assert job.generation_strategy == "white_bg_composite"
-    assert job.raw_generated_path is None
+    assert job.generation_strategy == "product_consistency_mouxihub"
+    assert captured["reference_image_path"] == str(contact_sheet_path)
+    assert "# CONSISTENCY ANCHOR" in captured["prompt"]
+    assert "ignored for white background" in captured["prompt"]
+    assert "pure white (#FFFFFF)" not in captured["prompt"]
+    assert job.raw_generated_path is not None
     assert Image.open(job.output_image_path).size == (800, 800)  # type: ignore[arg-type]
     assert job.generation_trace["target_size"] == {"width": 800, "height": 800}
 
@@ -651,9 +741,11 @@ def test_physical_generation_payload_forbids_extra_product_instances(
             return {"image": _png_bytes().hex()}
 
     class FakeClient:
-        async def post(self, endpoint, json):
+        async def post(self, endpoint, json=None, data=None, files=None):
             captured["endpoint"] = endpoint
             captured["payload"] = json
+            captured["data"] = data
+            captured["files"] = files
             return FakeResponse()
 
     client = PhysicalModelPipelineClient()
@@ -680,6 +772,409 @@ def test_physical_generation_payload_forbids_extra_product_instances(
     assert exclusion["enabled"] is True
     assert exclusion["allowed_product_instances"] == 1
     assert exclusion["forbid_duplicate_products"] is True
+
+
+def test_mouxihub_generation_payload_uses_vendor_compatible_shape(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    image_path, mask_path = _make_product(tmp_path)
+    product_layer_path = tmp_path / "product_layer.png"
+    control_path = tmp_path / "canny.png"
+    material_path = tmp_path / "material.png"
+    embedding_path = tmp_path / "pid.npy"
+    Image.open(image_path).save(product_layer_path)
+    Image.open(mask_path).save(control_path)
+    Image.open(mask_path).save(material_path)
+    np.save(embedding_path, np.array([0.1, 0.2], dtype=np.float32))
+
+    captured: dict = {}
+
+    class FakeResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": [{"b64_json": base64.b64encode(_png_bytes()).decode("utf-8")}]}
+
+    class FakeClient:
+        async def post(self, endpoint, json=None, data=None, files=None):
+            captured["endpoint"] = endpoint
+            captured["payload"] = json
+            captured["data"] = data
+            captured["files"] = files
+            return FakeResponse()
+
+    monkeypatch.setattr(settings, "generation_backend", "mouxihub")
+    monkeypatch.setattr(settings, "physical_pipeline_required", False)
+
+    client = GenerationClient()
+    client._client = FakeClient()  # type: ignore[assignment]
+
+    result = asyncio.run(
+        client.generate(
+            prompt="product lock prompt\npersonalized warm kitchen scene",
+            size="800x800",
+            reference_image_path=image_path,
+            product_mask_path=mask_path,
+            product_layer_path=str(product_layer_path),
+            control_signal_paths={"canny": str(control_path)},
+            material_map_paths={"material_1": str(material_path)},
+            part_relations=[{"part": "part_1", "area_ratio": 0.5}],
+            identity_embedding_path=str(embedding_path),
+            force_mouxihub=True,
+        )
+    )
+
+    assert result.startswith(b"\x89PNG")
+    assert captured["endpoint"] == "/v1/images/edits"
+    data = captured["data"]
+    files = captured["files"]
+    assert data["model"] == settings.gen_model_name
+    assert data["size"] == "800x800"
+    assert "# LOCAL GROUNDING MANIFEST" in data["prompt"]
+    assert "- remote_masked_edit: True" in data["prompt"]
+    assert "- product_mask_available_locally: True" in data["prompt"]
+    assert "- product_layer_available_locally: True" in data["prompt"]
+    assert "- control_maps_available_locally: canny" in data["prompt"]
+    assert "- material_maps_available_locally: material_1" in data["prompt"]
+    assert "- part_relation_count: 1" in data["prompt"]
+    assert "- identity_embedding_available_locally: True" in data["prompt"]
+    assert set(files) == {"image", "mask", "reference_image"}
+    assert files["image"][2] == "image/png"
+    assert files["mask"][2] == "image/png"
+
+
+def test_mouxihub_generation_payload_downsizes_reference_image(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    image_path = tmp_path / "large_reference.png"
+    mask_path = tmp_path / "large_mask.png"
+    layer_path = tmp_path / "large_layer.png"
+    control_path = tmp_path / "large_depth.png"
+    Image.new("RGB", (2400, 1200), (10, 20, 30)).save(image_path)
+    Image.new("L", (2400, 1200), 255).save(mask_path)
+    Image.new("RGB", (2400, 1200), (40, 50, 60)).save(layer_path)
+    Image.new("RGB", (2400, 1200), (70, 80, 90)).save(control_path)
+
+    captured: dict = {}
+
+    class FakeResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": [{"b64_json": base64.b64encode(_png_bytes()).decode("utf-8")}]}
+
+    class FakeClient:
+        async def post(self, endpoint, json=None, data=None, files=None):
+            captured["endpoint"] = endpoint
+            captured["payload"] = json
+            captured["data"] = data
+            captured["files"] = files
+            return FakeResponse()
+
+    monkeypatch.setattr(settings, "generation_backend", "mouxihub")
+    monkeypatch.setattr(settings, "physical_pipeline_required", False)
+    monkeypatch.setattr(settings, "mouxihub_grounding_max_side", 512)
+
+    client = GenerationClient()
+    client._client = FakeClient()  # type: ignore[assignment]
+
+    asyncio.run(
+        client.generate(
+            prompt="scene prompt",
+            size="1200x1200",
+            reference_image_path=str(image_path),
+            product_mask_path=str(mask_path),
+            product_layer_path=str(layer_path),
+            control_signal_paths={"depth": str(control_path)},
+            force_mouxihub=True,
+        )
+    )
+
+    assert captured["endpoint"] == "/v1/images/edits"
+    files = captured["files"]
+    decoded = Image.open(io.BytesIO(files["reference_image"][1]))
+    assert max(decoded.size) <= 512
+    assert files["image"][2] == "image/png"
+    assert files["mask"][2] == "image/png"
+
+
+def test_mouxihub_generation_falls_back_without_edit_assets(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    image_path, _mask_path = _make_product(tmp_path)
+    captured: dict = {}
+
+    class FakeResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": [{"b64_json": base64.b64encode(_png_bytes()).decode("utf-8")}]}
+
+    class FakeClient:
+        async def post(self, endpoint, json=None, data=None, files=None):
+            captured["endpoint"] = endpoint
+            captured["payload"] = json
+            captured["files"] = files
+            return FakeResponse()
+
+    monkeypatch.setattr(settings, "generation_backend", "mouxihub")
+    monkeypatch.setattr(settings, "physical_pipeline_required", False)
+
+    client = GenerationClient()
+    client._client = FakeClient()  # type: ignore[assignment]
+
+    asyncio.run(
+        client.generate(
+            prompt="scene prompt",
+            size="800x800",
+            reference_image_path=image_path,
+            force_mouxihub=True,
+        )
+    )
+
+    assert captured["endpoint"] == "/v1/images/generations"
+    assert captured["payload"]["image"].startswith("data:image/jpeg;base64,")
+    assert captured["files"] is None
+
+
+def test_mouxihub_edit_assets_lock_product_on_opaque_canvas(tmp_path: Path) -> None:
+    layer_path = tmp_path / "layer.png"
+    mask_path = tmp_path / "mask.png"
+    layer = Image.new("RGBA", (12, 12), (0, 0, 0, 0))
+    mask = Image.new("L", (12, 12), 0)
+    for x in range(4, 8):
+        for y in range(4, 8):
+            layer.putpixel((x, y), (200, 20, 30, 255))
+            mask.putpixel((x, y), 255)
+    layer.save(layer_path)
+    mask.save(mask_path)
+
+    image_png, mask_png = GenerationClient._build_mouxihub_edit_assets(
+        product_layer_path=str(layer_path),
+        product_mask_path=str(mask_path),
+    )
+
+    edit_image = Image.open(io.BytesIO(image_png)).convert("RGBA")
+    edit_mask = Image.open(io.BytesIO(mask_png)).convert("RGBA")
+
+    assert edit_image.getpixel((0, 0)) == (255, 255, 255, 255)
+    assert edit_image.getpixel((5, 5)) == (200, 20, 30, 255)
+    assert edit_mask.getpixel((0, 11))[:3] == (255, 255, 255)
+    assert edit_mask.getpixel((0, 11))[3] == 0
+    assert edit_mask.getpixel((5, 5))[:3] == (0, 0, 0)
+    assert edit_mask.getpixel((5, 5))[3] == 255
+    assert edit_mask.getpixel((3, 5))[:3] == (0, 0, 0)
+    assert edit_mask.getpixel((3, 5))[3] == 255
+
+
+def test_mouxihub_debug_print_summarizes_response(monkeypatch, capsys) -> None:
+    response = httpx.Response(
+        200,
+        json={
+            "data": [
+                {
+                    "b64_json": "x" * 120,
+                    "url": "https://example.test/image.png",
+                    "revised_prompt": "ok",
+                }
+            ]
+        },
+        request=httpx.Request("POST", "https://apicn.mouxihub.com/v1/images/edits"),
+    )
+    monkeypatch.setattr(settings, "mouxihub_debug_print", True)
+
+    GenerationClient._print_mouxihub_response(
+        endpoint="/v1/images/edits",
+        response=response,
+    )
+
+    out = capsys.readouterr().out
+    assert "endpoint=/v1/images/edits status=200" in out
+    assert "revised_prompt" in out
+    assert "x" * 80 not in out
+    assert "https://example.test/image.png" not in out
+
+
+def test_generation_payload_builder_maps_job_identity_assets(tmp_path: Path) -> None:
+    image_path, mask_path = _make_product(tmp_path)
+    pid_path = tmp_path / "pid.npy"
+    np.save(pid_path, np.array([0.1], dtype=np.float32))
+
+    from backend.models.job import Job
+
+    job = Job(job_id="job1", image_paths=[image_path])
+    job.update(
+        material_map_paths={"material_1": mask_path},
+        part_relations=[{"part": "part_1", "area_ratio": 0.5}],
+        pid_embedding_path=str(pid_path),
+    )
+
+    payload = GenerationPayloadBuilder().build(
+        job=job,
+        prompt="locked prompt",
+        size="800x800",
+        target_size=(800, 800),
+        raw_path=str(tmp_path / "raw.png"),
+        reference_layer_path=str(tmp_path / "reference_product_layer.png"),
+        reference_mask_path=str(tmp_path / "reference_product_mask.png"),
+        generation_control_paths={"canny": mask_path},
+        strict_diffusion=False,
+    )
+
+    assert payload.prompt == "locked prompt"
+    assert payload.reference_image_path == image_path
+    assert payload.product_mask_path.endswith("reference_product_mask.png")
+    assert payload.product_layer_path.endswith("reference_product_layer.png")
+    assert payload.control_signal_paths == {"canny": mask_path}
+    assert payload.material_map_paths == {"material_1": mask_path}
+    assert payload.part_relations == [{"part": "part_1", "area_ratio": 0.5}]
+    assert payload.identity_embedding_path == str(pid_path)
+    assert payload.force_physical is False
+    assert payload.force_mouxihub is True
+    assert GenerationPayloadBuilder.model_backend(strict_diffusion=True) == "mouxihub"
+    assert GenerationPayloadBuilder.model_backend(strict_diffusion=False) == "mouxihub"
+
+
+def test_payload_always_forces_mouxihub_edit_regardless_of_strict_diffusion(
+    tmp_path: Path,
+) -> None:
+    image_path, mask_path = _make_product(tmp_path)
+    from backend.models.job import Job
+
+    job = Job(job_id="job1", image_paths=[image_path])
+
+    for strict_diffusion in (True, False):
+        payload = GenerationPayloadBuilder().build(
+            job=job,
+            prompt="locked prompt",
+            size="800x800",
+            target_size=(800, 800),
+            raw_path=str(tmp_path / "raw.png"),
+            reference_layer_path=str(tmp_path / "reference_product_layer.png"),
+            reference_mask_path=str(tmp_path / "reference_product_mask.png"),
+            generation_control_paths={"canny": mask_path},
+            strict_diffusion=strict_diffusion,
+        )
+        assert payload.force_physical is False
+        assert payload.force_mouxihub is True
+        assert GenerationPayloadBuilder.model_backend(strict_diffusion=strict_diffusion) == "mouxihub"
+
+
+def test_generation_payload_prefers_cutout_contact_sheet_reference(
+    tmp_path: Path,
+) -> None:
+    image_path, mask_path = _make_product(tmp_path)
+    contact_sheet = tmp_path / "product_reference_contact_sheet.jpg"
+    Image.new("RGB", (100, 100), (240, 240, 240)).save(contact_sheet)
+
+    from backend.models.job import Job
+
+    job = Job(job_id="job1", image_paths=[image_path])
+    job.update(reference_contact_sheet_path=str(contact_sheet))
+
+    payload = GenerationPayloadBuilder().build(
+        job=job,
+        prompt="locked prompt",
+        size="800x800",
+        target_size=(800, 800),
+        raw_path=str(tmp_path / "raw.png"),
+        reference_layer_path=str(tmp_path / "reference_product_layer.png"),
+        reference_mask_path=str(tmp_path / "reference_product_mask.png"),
+        generation_control_paths={"canny": mask_path},
+        strict_diffusion=False,
+    )
+
+    assert payload.reference_image_path == str(contact_sheet)
+
+
+def test_reference_asset_builder_combines_all_uploaded_cutouts(
+    tmp_path: Path,
+    monkeypatch,
+    ) -> None:
+    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    image_a, mask_a = _make_product(tmp_path / "a")
+    image_b, mask_b = _make_product(tmp_path / "b")
+
+    cutouts, contact_sheet = ReferenceAssetBuilder().build_product_references(
+        image_paths=[image_a, image_b],
+        mask_groups=[
+            {"product": mask_a},
+            {"product": mask_b},
+        ],
+        job_id="job1",
+    )
+
+    assert len(cutouts) == 2
+    assert contact_sheet is not None
+    assert Path(contact_sheet).exists()
+    assert Image.open(contact_sheet).size[0] > Image.open(cutouts[0]).size[0]
+
+
+def test_product_consistency_prompt_is_template_free_and_user_prompt_led() -> None:
+    prompt = PromptBuilder().assemble_product_consistency_prompt(
+        ProductProfile(product_type="Adjustable Shoe Rack"),
+        style_prompt="鞋柜里满是Adjustable Shoe Rack，家居环境，第一层是一只皮鞋",
+        prompt_intent=PromptIntentParser.parse(
+            "鞋柜里满是Adjustable Shoe Rack，家居环境，第一层是一只皮鞋"
+        ),
+        reference_image_count=3,
+    )
+
+    assert "# CONSISTENCY ANCHOR" in prompt
+    assert "3 uploaded product cutout reference" in prompt
+    assert "# PERSONALIZED PROMPT - MUST BE FULFILLED" in prompt
+    assert "鞋柜里满是Adjustable Shoe Rack" in prompt
+    assert "Do not apply stock scene templates" in prompt
+    assert "pure white (#FFFFFF)" not in prompt
+    assert "# LAYER 3: SCENE CONTEXT" not in prompt
+    assert "Generated output must follow a preset" not in prompt
+
+
+def test_generation_backend_router_writes_and_resizes_raw_image(tmp_path: Path) -> None:
+    captured: dict = {}
+
+    class CapturingClient:
+        async def generate(self, **kwargs):
+            captured.update(kwargs)
+            return _png_bytes((10, 20, 30))
+
+    payload = GenerationPayload(
+        prompt="prompt",
+        size="8x8",
+        target_size=(8, 8),
+        raw_path=str(tmp_path / "raw.png"),
+        reference_image_path=None,
+        product_mask_path="mask.png",
+        product_layer_path="layer.png",
+        control_signal_paths={"canny": "canny.png"},
+        material_map_paths={},
+        part_relations=[],
+        identity_embedding_path=None,
+        force_physical=False,
+        force_mouxihub=True,
+    )
+
+    image = asyncio.run(
+        GenerationBackendRouter().generate_raw(  # type: ignore[arg-type]
+            CapturingClient(),
+            payload,
+        )
+    )
+
+    assert captured["prompt"] == "prompt"
+    assert captured["product_mask_path"] == "mask.png"
+    assert captured["product_layer_path"] == "layer.png"
+    assert captured["control_signal_paths"] == {"canny": "canny.png"}
+    assert image.size == (8, 8)
+    assert Image.open(payload.raw_path).size == (8, 8)
 
 
 def test_strict_segmentation_requires_physical_service(tmp_path: Path, monkeypatch) -> None:
@@ -732,6 +1227,7 @@ def test_strict_generation_does_not_fallback_to_composite(tmp_path: Path, monkey
             template_type="scene",
             scene_id="studio",
             platform_id="taobao_800",
+            mode="strict_diffusion",
         )
     )
 
@@ -805,7 +1301,7 @@ def test_composite_mode_uses_mouxihub_even_when_physical_backend_is_configured(
     assert job.output_image_path is not None
 
 
-def test_composite_mode_can_fallback_when_using_mouxihub_backend(
+def test_composite_mode_can_fallback_when_prompt_has_no_scene_intent(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -854,14 +1350,124 @@ def test_composite_mode_can_fallback_when_using_mouxihub_backend(
             template_type="scene",
             scene_id="studio",
             platform_id="taobao_800",
+            style_prompt="",
             mode="composite",
         )
     )
 
     assert job.status == JobStatus.COMPLETED
-    assert job.generation_strategy == "scene_composite_fallback"
+    assert job.generation_strategy == "product_consistency_mouxihub_fallback"
     assert job.fallback_reason == "upstream 502"
     assert job.output_image_path is not None
+
+
+def test_composite_fallback_scene_check_is_not_a_generation_gate(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    image_path, mask_path = _make_product(tmp_path)
+    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "physical_pipeline_required", False)
+    monkeypatch.setattr(settings, "generation_backend", "mouxihub")
+
+    orchestrator = JobOrchestrator()
+    job_id = orchestrator.create_job([image_path])
+    job = orchestrator.get_job(job_id)
+    assert job is not None
+    job.update(
+        status=JobStatus.ANALYZED,
+        product_profile=ProductProfile(product_type="shoe rack"),
+        mask_paths={"product": mask_path},
+    )
+
+    class FailingGenClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def generate(self, *args, **kwargs):
+            self.calls += 1
+            raise RuntimeError("upstream overloaded")
+
+    class PassingVerifier:
+        def verify(self, *args, **kwargs):
+            from backend.models.verification import MetricResult, VerificationResult
+
+            return VerificationResult(
+                passed=True,
+                metrics=[
+                    MetricResult("ssim", 1.0, 0.95, True),
+                    MetricResult("delta_e", 0.0, 2.0, True),
+                    MetricResult("pixel_altered_ratio", 0.0, 1.0, True),
+                    MetricResult("product_confidence", 1.0, 0.98, True),
+                ],
+                unaltered_percentage=100.0,
+                confidence_score=1.0,
+                confidence_threshold=0.98,
+            )
+
+    gen_client = FailingGenClient()
+    orchestrator._gen_client = gen_client  # type: ignore[assignment]
+    orchestrator._verifier = PassingVerifier()  # type: ignore[assignment]
+
+    asyncio.run(
+        orchestrator.run_generation(
+            job_id,
+            template_type="scene",
+            scene_id="lifestyle_home",
+            platform_id="taobao_800",
+            style_prompt="",
+            mode="composite",
+        )
+    )
+
+    assert gen_client.calls == 1
+    assert job.status == JobStatus.COMPLETED
+    assert job.fallback_reason == "upstream overloaded"
+    assert not job.error
+    assert job.generation_trace["fallback_reason"] == "upstream overloaded"
+    assert job.generation_trace["scene_verification"]["available"] is False
+
+
+def test_composite_mode_fails_instead_of_fallback_when_scene_intent_requires_generation(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    image_path, mask_path = _make_product(tmp_path)
+    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "physical_pipeline_required", False)
+    monkeypatch.setattr(settings, "generation_backend", "mouxihub")
+
+    orchestrator = JobOrchestrator()
+    job_id = orchestrator.create_job([image_path])
+    job = orchestrator.get_job(job_id)
+    assert job is not None
+    job.update(
+        status=JobStatus.ANALYZED,
+        product_profile=ProductProfile(product_type="manicure set"),
+        mask_paths={"product": mask_path},
+    )
+
+    class FailingGenClient:
+        async def generate(self, *args, **kwargs):
+            raise RuntimeError("upstream timeout")
+
+    orchestrator._gen_client = FailingGenClient()  # type: ignore[assignment]
+
+    asyncio.run(
+        orchestrator.run_generation(
+            job_id,
+            template_type="scene",
+            scene_id="studio",
+            platform_id="taobao_800",
+            style_prompt="Mom trimming baby's nails with the product",
+            mode="composite",
+        )
+    )
+
+    assert job.status == JobStatus.FAILED
+    assert job.fallback_reason is None
+    assert job.output_image_path is None
+    assert "upstream timeout" in (job.error or "")
 
 
 def test_composite_mode_does_not_require_strict_diffusion_dependencies(
@@ -970,6 +1576,7 @@ def test_strict_generation_records_physical_service_detail(tmp_path: Path, monke
             template_type="scene",
             scene_id="studio",
             platform_id="taobao_800",
+            mode="strict_diffusion",
         )
     )
 
@@ -1013,7 +1620,7 @@ def test_strict_generation_sends_physical_inputs_and_records_trace(tmp_path: Pat
 
             assert kwargs["strict_pixel_lock"] is True
             if kwargs["verification_stage"] == "raw":
-                assert kwargs["confidence_threshold"] == 0.15
+                assert kwargs["confidence_threshold"] == 0.35
             else:
                 assert kwargs["confidence_threshold"] == 0.91
             return VerificationResult(
@@ -1031,16 +1638,6 @@ def test_strict_generation_sends_physical_inputs_and_records_trace(tmp_path: Pat
     orchestrator._physical_pipeline = PassingPhysicalControls()  # type: ignore[assignment]
     orchestrator._gen_client = CapturingGenClient()  # type: ignore[assignment]
     orchestrator._verifier = PassingVerifier()  # type: ignore[assignment]
-
-    class PassingSceneVerifier:
-        async def verify(self, *args, **kwargs):
-            return SceneVerificationResult(
-                passed=True,
-                score=1.0,
-                reason="Scene prompt is visible.",
-            )
-
-    orchestrator._scene_verifier = PassingSceneVerifier()  # type: ignore[assignment]
 
     asyncio.run(
         orchestrator.run_generation(
@@ -1079,6 +1676,7 @@ def test_strict_generation_sends_physical_inputs_and_records_trace(tmp_path: Pat
     assert job.generation_trace["generation_retry_count"] == 0
     assert job.generation_trace["product_lock_prompt_hash"]
     assert job.generation_trace["scene_verification"]["passed"] is True
+    assert job.generation_trace["scene_verification"]["available"] is False
 
 
 def test_generation_repairs_prompt_after_repairable_raw_confidence_failure(
@@ -1087,6 +1685,7 @@ def test_generation_repairs_prompt_after_repairable_raw_confidence_failure(
 ) -> None:
     image_path, mask_path = _make_product(tmp_path)
     monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "raw_product_confidence_threshold", 0.15)
 
     orchestrator = JobOrchestrator()
     job_id = orchestrator.create_job([image_path])
@@ -1189,7 +1788,7 @@ def test_generation_repairs_prompt_after_repairable_raw_confidence_failure(
     assert job.generation_trace["raw_model_identity_threshold"] == 0.15
 
 
-def test_low_raw_confidence_does_not_block_successful_final_pixel_lock(
+def test_low_raw_confidence_blocks_single_product_prompt_even_when_final_pixel_lock_would_pass(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -1227,11 +1826,11 @@ def test_low_raw_confidence_does_not_block_successful_final_pixel_lock(
                         MetricResult("lpips", 0.5947, 0.03, False),
                         MetricResult("dino_similarity", 0.3025, 0.95, False),
                         MetricResult("pixel_altered_ratio", 85.9114, 0.5, False),
-                        MetricResult("product_confidence", 0.1143, 0.15, False),
+                        MetricResult("product_confidence", 0.1143, 0.35, False),
                     ],
                     unaltered_percentage=14.0886,
                     confidence_score=0.1143,
-                    confidence_threshold=0.15,
+                    confidence_threshold=0.35,
                 )
 
             return VerificationResult(
@@ -1263,11 +1862,103 @@ def test_low_raw_confidence_does_not_block_successful_final_pixel_lock(
         )
     )
 
+    assert job.status == JobStatus.FAILED
+    assert "Generated raw product confidence 0.114 is below threshold 0.350" in (
+        job.error or ""
+    )
+    assert job.raw_product_verification_report is not None
+    assert job.raw_product_verification_report.passed is False
+    assert job.raw_product_verification_report.confidence_score == 0.1143
+
+
+def test_multiplicity_prompt_allows_final_pixel_lock_after_low_raw_confidence(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    image_path, mask_path = _make_product(tmp_path)
+    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+
+    orchestrator = JobOrchestrator()
+    job_id = orchestrator.create_job([image_path])
+    job = orchestrator.get_job(job_id)
+    assert job is not None
+    job.update(
+        status=JobStatus.ANALYZED,
+        product_profile=ProductProfile(
+            product_type="Home Organization",
+            sub_category="Shoe Rack / Shoe Organizer",
+        ),
+        mask_paths={"product": mask_path},
+    )
+
+    class PassingPhysicalControls:
+        async def build_control_signals(self, *args, **kwargs):
+            return {"canny": mask_path, "depth": mask_path, "normal": mask_path}
+
+    class CapturingGenClient:
+        async def generate(self, *args, **kwargs):
+            return _png_bytes((40, 40, 40))
+
+    class RawFailsFinalPassesVerifier:
+        def verify(self, *args, **kwargs):
+            from backend.models.verification import MetricResult, VerificationResult
+
+            if kwargs["verification_stage"] == "raw":
+                return VerificationResult(
+                    passed=False,
+                    metrics=[
+                        MetricResult("ssim", 0.5705, 0.98, False),
+                        MetricResult("delta_e", 35.3684, 1.5, False),
+                        MetricResult("lpips", 0.4621, 0.03, False),
+                        MetricResult("dino_similarity", 0.3138, 0.95, False),
+                        MetricResult("pixel_altered_ratio", 97.9424, 0.5, False),
+                        MetricResult("product_confidence", 0.2085, 0.35, False),
+                    ],
+                    unaltered_percentage=2.0576,
+                    confidence_score=0.2085,
+                    confidence_threshold=0.35,
+                )
+
+            return VerificationResult(
+                passed=True,
+                metrics=[
+                    MetricResult("ssim", 1.0, 0.98, True),
+                    MetricResult("delta_e", 0.0, 1.5, True),
+                    MetricResult("pixel_altered_ratio", 0.0, 0.5, True),
+                    MetricResult("product_confidence", 1.0, kwargs["confidence_threshold"], True),
+                ],
+                unaltered_percentage=100.0,
+                confidence_score=1.0,
+                confidence_threshold=kwargs["confidence_threshold"],
+            )
+
+    orchestrator._physical_pipeline = PassingPhysicalControls()  # type: ignore[assignment]
+    orchestrator._gen_client = CapturingGenClient()  # type: ignore[assignment]
+    orchestrator._verifier = RawFailsFinalPassesVerifier()  # type: ignore[assignment]
+
+    asyncio.run(
+        orchestrator.run_generation(
+            job_id,
+            template_type="scene",
+            scene_id="",
+            platform_id="taobao_800",
+            style_prompt=(
+                "鞋柜里满是Shoe Organizer，Shoe Organizer鞋子摆放有序，"
+                "第一层是一只皮鞋，第二层是另外一只皮鞋"
+            ),
+            mode="strict_diffusion",
+            strictness="pixel_lock",
+            confidence_threshold=0.91,
+        )
+    )
+
     assert job.status == JobStatus.COMPLETED
-    assert job.generation_trace["raw_product_verification"]["passed"] is False
-    assert job.generation_trace["raw_product_verification"]["confidence_score"] == 0.1143
-    assert job.generation_trace["verification"]["passed"] is True
-    assert job.generation_trace["generation_retry_count"] == 1
+    assert job.raw_product_verification_report is not None
+    assert job.raw_product_verification_report.passed is False
+    assert job.verification_report is not None
+    assert job.verification_report.passed is True
+    assert job.generation_trace["raw_product_verification"]["confidence_score"] == 0.2085
+    assert job.generation_trace["prompt_intent"]["allows_product_multiplicity"] is True
 
 
 def test_generation_repairs_prompt_after_final_confidence_failure(
@@ -1278,6 +1969,7 @@ def test_generation_repairs_prompt_after_final_confidence_failure(
     monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
     monkeypatch.setattr(settings, "physical_pipeline_required", False)
     monkeypatch.setattr(settings, "generation_backend", "mouxihub")
+    monkeypatch.setattr(settings, "raw_product_confidence_threshold", 0.15)
 
     orchestrator = JobOrchestrator()
     job_id = orchestrator.create_job([image_path])
@@ -1345,16 +2037,6 @@ def test_generation_repairs_prompt_after_final_confidence_failure(
     orchestrator._gen_client = CapturingGenClient()  # type: ignore[assignment]
     verifier = FinalRepairVerifier()
     orchestrator._verifier = verifier  # type: ignore[assignment]
-
-    class PassingSceneVerifier:
-        async def verify(self, *args, **kwargs):
-            return SceneVerificationResult(
-                passed=True,
-                score=1.0,
-                reason="Scene prompt is visible.",
-            )
-
-    orchestrator._scene_verifier = PassingSceneVerifier()  # type: ignore[assignment]
 
     asyncio.run(
         orchestrator.run_generation(
@@ -1456,7 +2138,7 @@ def test_scene_verifier_fails_when_required_prompt_elements_are_missing(
     assert result.missing == ["mother", "baby", "feeding action"]
 
 
-def test_generation_completes_when_scene_prompt_is_not_fulfilled_but_product_passes(
+def test_generation_ignores_scene_prompt_fulfillment_for_success_gate(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -1496,20 +2178,9 @@ def test_generation_completes_when_scene_prompt_is_not_fulfilled_but_product_pas
                 confidence_threshold=kwargs["confidence_threshold"],
             )
 
-    class FailingSceneVerifier:
-        async def verify(self, *args, **kwargs):
-            return SceneVerificationResult(
-                passed=False,
-                score=0.0,
-                threshold=0.75,
-                missing=["cup", "action of feeding with cup"],
-                reason="Mother and baby are visible, but the cup feeding action is missing.",
-            )
-
     orchestrator._gen_client = CapturingGenClient()  # type: ignore[assignment]
     orchestrator._physical_pipeline = PassingPhysicalControls()  # type: ignore[assignment]
     orchestrator._verifier = PassingVerifier()  # type: ignore[assignment]
-    orchestrator._scene_verifier = FailingSceneVerifier()  # type: ignore[assignment]
 
     asyncio.run(
         orchestrator.run_generation(
@@ -1523,15 +2194,14 @@ def test_generation_completes_when_scene_prompt_is_not_fulfilled_but_product_pas
     )
 
     assert job.status == JobStatus.COMPLETED
-    assert job.error is None
+    assert not job.error
     assert job.scene_verification_report is not None
-    assert job.scene_verification_report.passed is False
-    assert job.scene_verification_report.missing == ["cup", "action of feeding with cup"]
-    assert job.generation_trace["verification"]["passed"] is True
-    assert job.generation_trace["scene_verification"]["passed"] is False
+    assert job.scene_verification_report.passed is True
+    assert job.scene_verification_report.available is False
+    assert "# SCENE FULFILLMENT FEEDBACK PROMPT PATCH" not in (job.generated_prompt or "")
 
 
-def test_scene_fulfillment_failure_is_diagnostic_not_regeneration_gate(
+def test_scene_fulfillment_failure_does_not_trigger_prompt_repair(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -1574,24 +2244,8 @@ def test_scene_fulfillment_failure_is_diagnostic_not_regeneration_gate(
                 confidence_threshold=kwargs["confidence_threshold"],
             )
 
-    class FailingSceneVerifier:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        async def verify(self, *args, **kwargs):
-            self.calls += 1
-            return SceneVerificationResult(
-                passed=False,
-                score=0.0,
-                threshold=0.75,
-                missing=["Mom", "Baby", "Feeding action"],
-                reason="Only a portable water bottle on a table is visible.",
-            )
-
-    scene_verifier = FailingSceneVerifier()
     orchestrator._gen_client = CapturingGenClient()  # type: ignore[assignment]
     orchestrator._verifier = PassingVerifier()  # type: ignore[assignment]
-    orchestrator._scene_verifier = scene_verifier  # type: ignore[assignment]
 
     asyncio.run(
         orchestrator.run_generation(
@@ -1607,7 +2261,5 @@ def test_scene_fulfillment_failure_is_diagnostic_not_regeneration_gate(
     assert job.status == JobStatus.COMPLETED
     assert len(prompts) == 1
     assert "# SCENE FULFILLMENT FEEDBACK PROMPT PATCH" not in prompts[0]
-    assert scene_verifier.calls == 1
-    assert job.generation_trace["scene_retry_count"] == 0
-    assert job.generation_trace["scene_feedback_prompt"] == ""
-    assert job.generation_trace["scene_verification"]["passed"] is False
+    assert job.generation_trace["scene_verification"]["passed"] is True
+    assert job.generation_trace["scene_verification"]["available"] is False
