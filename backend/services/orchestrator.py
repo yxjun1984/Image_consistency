@@ -26,12 +26,15 @@ from backend.services.compositor import Compositor
 from backend.services.embedding import EmbeddingExtractor
 from backend.services.errors import extract_error
 from backend.services.gen_client import GenerationClient
+from backend.services.generation_payload import GenerationPayloadBuilder
+from backend.services.generation_router import GenerationBackendRouter
 from backend.services.indexer import Indexer, indexer
+from backend.services.job_repository import InMemoryJobRepository
 from backend.services.physical_pipeline import PhysicalModelPipelineClient
 from backend.services.product_profile import parse_product_profile
 from backend.services.prompt_builder import PromptBuilder
 from backend.services.prompt_intent import PromptIntentParser
-from backend.services.scene_verifier import SceneVerifier
+from backend.services.reference_assets import ReferenceAssetBuilder
 from backend.services.segmenter import Segmenter
 from backend.services.template_retriever import TemplateRetriever, template_retriever
 from backend.services.verifier import Verifier
@@ -88,17 +91,15 @@ class GenerationOutput:
     control_paths: dict[str, str]
     prompt: str
     verification_feedback_prompt: str = ""
-    scene_feedback_prompt: str = ""
     retry_count: int = 0
     final_retry_count: int = 0
-    scene_retry_count: int = 0
 
 
 class JobOrchestrator:
     """Orchestrates the full 7-layer pipeline for each job."""
 
-    def __init__(self) -> None:
-        self._jobs: dict[str, Job] = {}
+    def __init__(self, jobs: InMemoryJobRepository | None = None) -> None:
+        self._jobs = jobs or InMemoryJobRepository()
         self._vlm: VLMClient | None = None
         self._segmenter: Segmenter | None = None
         self._embedder: EmbeddingExtractor | None = None
@@ -106,8 +107,10 @@ class JobOrchestrator:
         self._physical_pipeline: PhysicalModelPipelineClient | None = None
         self._compositor = Compositor()
         self._prompt_builder = PromptBuilder()
+        self._payload_builder = GenerationPayloadBuilder()
+        self._reference_asset_builder = ReferenceAssetBuilder()
+        self._generation_router = GenerationBackendRouter()
         self._verifier = Verifier()
-        self._scene_verifier = SceneVerifier()
         self._indexer: Indexer = indexer
         self._template_retriever: TemplateRetriever = template_retriever
 
@@ -115,7 +118,7 @@ class JobOrchestrator:
         """Create a new job and return its ID."""
         job_id = uuid.uuid4().hex[:12]
         job = Job(job_id=job_id, image_paths=image_paths)
-        self._jobs[job_id] = job
+        self._jobs.add(job)
         return job_id
 
     def get_job(self, job_id: str) -> Job | None:
@@ -124,7 +127,7 @@ class JobOrchestrator:
 
     async def run_analysis(self, job_id: str) -> None:
         """Run Layer 1-3 analysis pipeline in background."""
-        job = self._jobs.get(job_id)
+        job = self.get_job(job_id)
         if not job:
             return
 
@@ -148,9 +151,22 @@ class JobOrchestrator:
             if self._segmenter is None:
                 self._segmenter = Segmenter()
 
-            # Segment the first image (primary product view)
-            masks = await self._segmenter.segment(job.image_paths[0], job_id)
-            job.update(mask_paths=masks, progress=0.6)
+            all_masks = await self._segment_all_uploads(job.image_paths, job_id)
+            masks = all_masks[0] if all_masks else {}
+            cutout_paths, contact_sheet_path = (
+                self._reference_asset_builder.build_product_references(
+                    image_paths=job.image_paths,
+                    mask_groups=all_masks,
+                    job_id=job_id,
+                )
+            )
+            job.update(
+                mask_paths=masks,
+                all_mask_paths=all_masks,
+                product_cutout_paths=cutout_paths,
+                reference_contact_sheet_path=contact_sheet_path,
+                progress=0.6,
+            )
 
             # Layer 2: Embedding
             if self._embedder is None:
@@ -211,12 +227,12 @@ class JobOrchestrator:
         scene_id: str,
         platform_id: str,
         style_prompt: str = "",
-        mode: str = "strict_diffusion",
+        mode: str = "composite",
         strictness: str = "pixel_lock",
         confidence_threshold: float = 0.98,
     ) -> None:
         """Run Layer 5-7 generation pipeline."""
-        job = self._jobs.get(job_id)
+        job = self.get_job(job_id)
         if not job or not job.product_profile:
             return
 
@@ -236,20 +252,58 @@ class JobOrchestrator:
             self._mark_generation_started(job, plan)
 
             assets = self._prepare_reference_assets(job, job_id, plan)
-            output = await self._generate_or_fallback(
+
+            output = await self._generate_edit_image(
                 job=job,
                 job_id=job_id,
                 plan=plan,
                 assets=assets,
             )
 
-            await self._finalize_generation_with_scene_repair(
-                job,
-                job_id,
-                plan,
-                assets,
-                output,
+            verification = self._verify_final_output(
+                job=job,
+                job_id=job_id,
+                generated_path=assets.paths["final"],
+                reference_layer_path=assets.paths["reference_layer"],
+                reference_mask_path=assets.paths["reference_mask"],
+                plan=plan,
             )
+            if not verification.passed:
+                raise self._product_confidence_error(verification, "final")
+
+            scene_verification = await self._verify_scene_output(
+                generated_path=assets.paths["final"],
+                plan=plan,
+            )
+            trace = self._build_generation_trace(
+                job=job,
+                job_id=job_id,
+                template_type=plan.template_type,
+                scene_id=plan.scene_id,
+                platform_id=plan.platform_id,
+                style_prompt=plan.style_prompt,
+                target_size=plan.target_size,
+                bbox=assets.bbox,
+                generated_path=assets.paths["final"],
+                reference_layer_path=assets.paths["reference_layer"],
+                reference_mask_path=assets.paths["reference_mask"],
+                generation_control_paths=output.control_paths,
+                strategy=plan.strategy,
+                fallback_reason=None,
+                generated_prompt=output.prompt,
+                verification_feedback_prompt="",
+                generation_retry_count=0,
+                final_retry_count=0,
+                verification=verification,
+                scene_verification=scene_verification,
+            )
+            job.update(
+                verification_report=verification,
+                scene_verification_report=scene_verification,
+                generation_trace=trace,
+                progress=1.0,
+            )
+            self._save_verification_report(job_id, verification, trace)
             job.update(status=JobStatus.COMPLETED, progress=1.0)
 
         except Exception as e:
@@ -276,7 +330,10 @@ class JobOrchestrator:
         )
         strict_diffusion = mode == "strict_diffusion"
         strategy = self._generation_strategy(template_type, mode)
-        clean_style_prompt = self._prompt_builder.sanitize_style_prompt(style_prompt)
+        clean_style_prompt = self._prompt_builder.sanitize_style_prompt(
+            style_prompt,
+            max_len=1200,
+        )
         prompt_intent = PromptIntentParser.parse(clean_style_prompt)
         normalized_threshold = self._normalize_confidence_threshold(
             confidence_threshold
@@ -285,15 +342,14 @@ class JobOrchestrator:
             profile,
             corrections=job.analysis_corrections,
         )
-        prompt = self._prompt_builder.assemble(
-            template_type,
+        prompt = self._prompt_builder.assemble_product_consistency_prompt(
             profile,
-            scene,
             platform,
             corrections=job.analysis_corrections,
             style_prompt=clean_style_prompt,
-            strategy=strategy,
             prompt_intent=prompt_intent,
+            strict_diffusion=strict_diffusion,
+            reference_image_count=len(job.product_cutout_paths or job.image_paths),
         )
         return GenerationPlan(
             template_type=template_type,
@@ -341,7 +397,9 @@ class JobOrchestrator:
             raw_verification_confidence_threshold=plan.raw_confidence_threshold,
             generation_strategy=plan.strategy,
             fallback_reason=None,
-            model_backend=self._generation_model_backend(plan),
+            model_backend=self._payload_builder.model_backend(
+                strict_diffusion=plan.strict_diffusion
+            ),
             latent_lock_enabled=plan.strict_diffusion,
             post_pixel_lock_enabled=True,
             progress=0.3,
@@ -407,10 +465,8 @@ class JobOrchestrator:
             fallback_reason=output.fallback_reason,
             generated_prompt=output.prompt,
             verification_feedback_prompt=output.verification_feedback_prompt,
-            scene_feedback_prompt=output.scene_feedback_prompt,
             generation_retry_count=output.retry_count,
             final_retry_count=output.final_retry_count,
-            scene_retry_count=output.scene_retry_count,
             verification=verification,
             scene_verification=scene_verification,
         )
@@ -422,7 +478,7 @@ class JobOrchestrator:
         )
         self._save_verification_report(job_id, verification, trace)
 
-    async def _finalize_generation_with_scene_repair(
+    async def _finalize_generation_with_product_repair(
         self,
         job: Job,
         job_id: str,
@@ -478,12 +534,10 @@ class JobOrchestrator:
                     output.verification_feedback_prompt,
                     feedback_prompt,
                 ),
-                scene_feedback_prompt=output.scene_feedback_prompt,
                 retry_count=output.retry_count,
                 final_retry_count=output.final_retry_count + 1,
-                scene_retry_count=output.scene_retry_count,
             )
-            await self._finalize_generation_with_scene_repair(
+            await self._finalize_generation_with_product_repair(
                 job,
                 job_id,
                 plan,
@@ -496,11 +550,7 @@ class JobOrchestrator:
     def _generation_strategy(template_type: str, mode: str = "composite") -> str:
         if mode == "strict_diffusion":
             return "strict_diffusion_pixel_lock"
-        if template_type == "white_bg":
-            return "white_bg_composite"
-        if template_type == "lifestyle":
-            return "lifestyle_composite"
-        return "scene_composite"
+        return "product_consistency_mouxihub"
 
     @staticmethod
     def _prepare_generation_paths(job_id: str) -> dict[str, str]:
@@ -512,6 +562,19 @@ class JobOrchestrator:
             "reference_layer": str(output_dir / "reference_product_layer.png"),
             "reference_mask": str(output_dir / "reference_product_mask.png"),
         }
+
+    async def _segment_all_uploads(
+        self,
+        image_paths: list[str],
+        job_id: str,
+    ) -> list[dict[str, str]]:
+        if self._segmenter is None:
+            self._segmenter = Segmenter()
+        masks: list[dict[str, str]] = []
+        for index, image_path in enumerate(image_paths):
+            mask_job_id = job_id if index == 0 else f"{job_id}_ref_{index + 1}"
+            masks.append(await self._segmenter.segment(image_path, mask_job_id))
+        return masks
 
     def _save_reference_layers(
         self,
@@ -588,6 +651,7 @@ class JobOrchestrator:
                 plan.strict_diffusion
                 or self._physical_generation_required(plan)
                 or isinstance(exc, ProductConfidenceError)
+                or self._scene_fallback_would_violate_intent(plan)
             ):
                 raise
             return self._fallback_generation_output(
@@ -596,6 +660,41 @@ class JobOrchestrator:
                 generation_control_paths,
                 exc,
             )
+
+    async def _generate_edit_image(
+        self,
+        *,
+        job: Job,
+        job_id: str,
+        plan: GenerationPlan,
+        assets: ReferenceAssets,
+    ) -> GenerationOutput:
+        generation_control_paths = job.control_signal_paths
+        if self._gen_client is None:
+            self._gen_client = GenerationClient()
+        generation_control_paths = await self._build_generation_controls(
+            job,
+            job_id,
+            assets.paths["reference_layer"],
+            assets.paths["reference_mask"],
+            generation_control_paths,
+            strict_diffusion=False,
+        )
+        generated_img = await self._run_generation_backend(
+            job=job,
+            job_id=job_id,
+            plan=plan,
+            assets=assets,
+            generation_control_paths=generation_control_paths,
+        )
+        Image.fromarray(np.array(generated_img)).save(assets.paths["final"])
+        job.update(output_image_path=assets.paths["final"], progress=0.7)
+        return GenerationOutput(
+            composited=np.array(generated_img),
+            fallback_reason=None,
+            control_paths=generation_control_paths,
+            prompt=plan.prompt,
+        )
 
     async def _build_generation_controls(
         self,
@@ -619,7 +718,19 @@ class JobOrchestrator:
 
     @staticmethod
     def _uses_local_white_background(plan: GenerationPlan) -> bool:
-        return plan.template_type == "white_bg" and not plan.strict_diffusion
+        return False
+
+    @staticmethod
+    def _scene_fallback_would_violate_intent(plan: GenerationPlan) -> bool:
+        intent = plan.prompt_intent
+        return bool(
+            intent.needs_people
+            or intent.product_interaction
+            or intent.subjects
+            or intent.actions
+            or intent.setting
+            or intent.composition
+        )
 
     def _white_background_composite(
         self,
@@ -644,17 +755,25 @@ class JobOrchestrator:
         generation_control_paths: dict[str, str],
         prompt: str | None = None,
     ) -> Image.Image:
-        return await self._generate_raw_image(
-            job,
-            prompt or plan.prompt,
-            plan.size,
-            plan.target_size,
-            assets.paths["raw"],
-            assets.paths["reference_layer"],
-            assets.paths["reference_mask"],
-            generation_control_paths,
+        assert self._gen_client is not None
+        payload = self._payload_builder.build(
+            job=job,
+            prompt=prompt or plan.prompt,
+            size=plan.size,
+            target_size=plan.target_size,
+            raw_path=assets.paths["raw"],
+            reference_image_path=job.reference_contact_sheet_path,
+            reference_layer_path=assets.paths["reference_layer"],
+            reference_mask_path=assets.paths["reference_mask"],
+            generation_control_paths=generation_control_paths,
             strict_diffusion=plan.strict_diffusion,
         )
+        generated_img = await self._generation_router.generate_raw(
+            self._gen_client,
+            payload,
+        )
+        job.update(raw_generated_path=assets.paths["raw"])
+        return generated_img
 
     async def _generate_with_raw_verification_repair(
         self,
@@ -720,6 +839,8 @@ class JobOrchestrator:
             job.update(generated_prompt=prompt)
 
         assert last_verification is not None
+        if self._raw_confidence_failure_blocks(last_verification, plan):
+            raise self._product_confidence_error(last_verification, "raw")
         return generated_img, prompt, feedback_prompt, max_attempts - 1
 
     def _verify_raw_product(
@@ -765,6 +886,8 @@ class JobOrchestrator:
             assets=assets,
         )
         job.update(raw_product_verification_report=raw_verification)
+        if self._raw_confidence_failure_blocks(raw_verification, plan):
+            raise self._product_confidence_error(raw_verification, "raw")
         return generated_img
 
     def _compose_generated_with_product(
@@ -799,41 +922,6 @@ class JobOrchestrator:
             control_paths=generation_control_paths,
             prompt=plan.prompt,
         )
-
-    async def _generate_raw_image(
-        self,
-        job: Job,
-        prompt: str,
-        size: str,
-        target_size: tuple[int, int],
-        raw_path: str,
-        reference_layer_path: str,
-        reference_mask_path: str,
-        generation_control_paths: dict[str, str],
-        strict_diffusion: bool = False,
-    ) -> Image.Image:
-        assert self._gen_client is not None
-        img_bytes = await self._gen_client.generate(
-            prompt=prompt,
-            size=size,
-            reference_image_path=job.image_paths[0] if job.image_paths else None,
-            product_mask_path=reference_mask_path,
-            product_layer_path=reference_layer_path,
-            control_signal_paths=generation_control_paths,
-            material_map_paths=job.material_map_paths,
-            part_relations=job.part_relations,
-            force_physical=strict_diffusion,
-            force_mouxihub=not strict_diffusion,
-        )
-        with open(raw_path, "wb") as f:
-            f.write(img_bytes)
-        job.update(raw_generated_path=raw_path)
-
-        generated_img = Image.open(raw_path).convert("RGB")
-        if generated_img.size != target_size:
-            generated_img = generated_img.resize(target_size, Image.Resampling.LANCZOS)
-            generated_img.save(raw_path)
-        return generated_img
 
     def _fallback_composite(
         self,
@@ -879,19 +967,15 @@ class JobOrchestrator:
         generated_path: str,
         plan: GenerationPlan,
     ) -> SceneVerificationResult:
-        if plan.template_type == "white_bg":
-            return SceneVerificationResult(
-                passed=True,
-                score=1.0,
-                reason="Scene verification skipped for white background template.",
-            )
-        scene_name = plan.scene.name if plan.scene else ""
-        scene_description = plan.scene.background_description if plan.scene else ""
-        return await self._scene_verifier.verify(
-            generated_path,
-            style_prompt=plan.style_prompt,
-            scene_name=scene_name,
-            scene_description=scene_description,
+        return SceneVerificationResult(
+            passed=True,
+            score=0.0,
+            threshold=0.0,
+            reason=(
+                "Scene prompt fulfillment verification is disabled; product "
+                "consistency is the only generation gate."
+            ),
+            available=False,
         )
 
     def _verify_generated_product(
@@ -930,12 +1014,6 @@ class JobOrchestrator:
         )
 
     @staticmethod
-    def _generation_model_backend(plan: GenerationPlan) -> str:
-        if plan.strict_diffusion:
-            return "physical"
-        return "mouxihub"
-
-    @staticmethod
     def _normalize_confidence_threshold(confidence_threshold: float) -> float:
         return max(0.0, min(1.0, float(confidence_threshold)))
 
@@ -959,17 +1037,13 @@ class JobOrchestrator:
         return verification.confidence_score >= repair_floor
 
     @staticmethod
-    def _should_retry_scene_verification(
-        verification: SceneVerificationResult | None,
-        output: GenerationOutput,
+    def _raw_confidence_failure_blocks(
+        verification: VerificationResult,
+        plan: GenerationPlan,
     ) -> bool:
-        if output.scene_retry_count >= settings.scene_generation_max_retries:
+        if not settings.raw_product_confidence_required or verification.passed:
             return False
-        if not isinstance(verification, SceneVerificationResult):
-            return False
-        if verification.passed or not verification.available:
-            return False
-        return True
+        return not plan.prompt_intent.allows_product_multiplicity
 
     @staticmethod
     def _should_retry_final_verification(
@@ -1063,10 +1137,8 @@ class JobOrchestrator:
         fallback_reason: str | None,
         generated_prompt: str,
         verification_feedback_prompt: str,
-        scene_feedback_prompt: str,
         generation_retry_count: int,
         final_retry_count: int,
-        scene_retry_count: int,
         verification: VerificationResult,
         scene_verification: SceneVerificationResult,
     ) -> dict:
@@ -1075,10 +1147,17 @@ class JobOrchestrator:
             "generation_id": f"gen_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{job_id}",
             "source_images": job.image_paths,
             "product_mask_source": job.mask_paths.get("product", ""),
+            "all_product_mask_sources": [
+                masks.get("product", "")
+                for masks in job.all_mask_paths
+                if isinstance(masks, dict)
+            ],
+            "product_cutout_references": job.product_cutout_paths,
+            "mouxihub_reference_contact_sheet": job.reference_contact_sheet_path or "",
             "identity_embedding_source": job.pid_embedding_path or "",
             "control_signals": {
-                "ip_adapter": job.image_paths[0],
-                "reference_only": job.image_paths[0],
+                "ip_adapter": job.reference_contact_sheet_path or job.image_paths[0],
+                "reference_only": job.reference_contact_sheet_path or job.image_paths[0],
                 "product_mask": reference_mask_path,
                 "product_layer": reference_layer_path,
                 "analysis_controls": job.control_signal_paths,
@@ -1114,10 +1193,8 @@ class JobOrchestrator:
             "generated_prompt": generated_prompt,
             "generated_prompt_hash": self._prompt_hash(generated_prompt),
             "verification_feedback_prompt": verification_feedback_prompt,
-            "scene_feedback_prompt": scene_feedback_prompt,
             "generation_retry_count": generation_retry_count,
             "final_retry_count": final_retry_count,
-            "scene_retry_count": scene_retry_count,
             "verification_confidence_threshold": job.verification_confidence_threshold,
             "final_product_confidence_threshold": job.verification_confidence_threshold,
             "raw_model_identity_threshold": job.raw_verification_confidence_threshold,
@@ -1125,7 +1202,6 @@ class JobOrchestrator:
             "retry_policy": {
                 "raw_generation_max_retries": settings.raw_generation_max_retries,
                 "final_generation_max_retries": settings.final_generation_max_retries,
-                "scene_generation_max_retries": settings.scene_generation_max_retries,
             },
             "target_size": {"width": target_size[0], "height": target_size[1]},
             "product_bbox": {

@@ -2270,3 +2270,67 @@ def test_scene_fulfillment_failure_does_not_trigger_prompt_repair(
     assert "# SCENE FULFILLMENT FEEDBACK PROMPT PATCH" not in prompts[0]
     assert job.generation_trace["scene_verification"]["passed"] is True
     assert job.generation_trace["scene_verification"]["available"] is False
+
+
+def test_mouxihub_edit_return_image_is_final_and_passes_single_product_gate(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    image_path, mask_path = _make_product(tmp_path)
+    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+
+    orchestrator = JobOrchestrator()
+    job_id = orchestrator.create_job([image_path])
+    job = orchestrator.get_job(job_id)
+    assert job is not None
+    job.update(
+        status=JobStatus.ANALYZED,
+        product_profile=ProductProfile(product_type="shoe"),
+        mask_paths={"product": mask_path},
+    )
+
+    class CapturingGenClient:
+        async def generate(self, *args, **kwargs):
+            return _png_bytes((30, 30, 30))
+
+    class PassingVerifier:
+        def verify(self, *args, **kwargs):
+            from backend.models.verification import MetricResult, VerificationResult
+
+            return VerificationResult(
+                passed=True,
+                metrics=[
+                    MetricResult("ssim", 1.0, 0.95, True),
+                    MetricResult("delta_e", 0.0, 2.0, True),
+                    MetricResult("pixel_altered_ratio", 0.0, 1.0, True),
+                    MetricResult("product_confidence", 1.0, 0.98, True),
+                ],
+                unaltered_percentage=100.0,
+                confidence_score=1.0,
+                confidence_threshold=kwargs["confidence_threshold"],
+            )
+
+    orchestrator._gen_client = CapturingGenClient()  # type: ignore[assignment]
+    orchestrator._verifier = PassingVerifier()  # type: ignore[assignment]
+
+    asyncio.run(
+        orchestrator.run_generation(
+            job_id,
+            template_type="scene",
+            scene_id="studio",
+            platform_id="taobao_800",
+            style_prompt="a shoe on a wooden floor",
+            mode="strict_diffusion",
+        )
+    )
+
+    assert job.status == JobStatus.COMPLETED
+    assert job.output_image_path is not None
+    assert job.fallback_reason is None
+    assert job.raw_product_verification_report is None
+    assert job.verification_report is not None
+    assert job.verification_report.passed is True
+    assert job.generation_trace["raw_product_verification"] is None
+    assert job.generation_trace["model_backend"] == "mouxihub"
+    assert job.generation_trace["scene_verification"]["passed"] is True
+    assert job.generation_trace["scene_verification"]["available"] is False
