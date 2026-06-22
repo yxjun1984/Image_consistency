@@ -62,7 +62,7 @@ class Job:
     raw_generated_path: str | None = None
     generation_strategy: str | None = None
     fallback_reason: str | None = None
-    model_backend: str = "physical"
+    model_backend: str = "mouxihub"
     latent_lock_enabled: bool = False
     post_pixel_lock_enabled: bool = False
     generation_trace: dict[str, Any] = field(default_factory=dict)

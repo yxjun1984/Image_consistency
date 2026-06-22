@@ -1679,6 +1679,13 @@ def test_strict_generation_sends_physical_inputs_and_records_trace(tmp_path: Pat
     assert job.generation_trace["scene_verification"]["available"] is False
 
 
+def test_job_default_model_backend_is_mouxihub() -> None:
+    from backend.models.job import Job
+
+    job = Job(job_id="job1", image_paths=["x.png"])
+    assert job.model_backend == "mouxihub"
+
+
 def test_generation_repairs_prompt_after_repairable_raw_confidence_failure(
     tmp_path: Path,
     monkeypatch,
