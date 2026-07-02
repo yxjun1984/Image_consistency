@@ -124,60 +124,148 @@ class Segmenter:
         pipeline we keep the exact product mask and decompose visible connected
         product regions into deterministic part masks so later layers can trace
         placement/proportion metadata even when SAM2 is not installed.
+
+        Enhancement: edge-guided subdivision — Canny edges inside large connected
+        components are used to split them into finer sub-parts, yielding more
+        meaningful part topology for the identity contract.
         """
         import cv2
 
+        binary = (mask_np > 0.5).astype(np.uint8)
         num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
-            (mask_np > 0.5).astype(np.uint8), connectivity=8
+            binary, connectivity=8
         )
-        total_area = float((mask_np > 0.5).sum())
+        total_area = float(binary.sum())
         components: list[tuple[int, int]] = []
         for label in range(1, num_labels):
             area = int(stats[label, cv2.CC_STAT_AREA])
-            if total_area and area / total_area >= 0.01:
+            if total_area and area / total_area >= 0.005:  # lowered from 0.01
                 components.append((label, area))
 
         components.sort(key=lambda item: item[1], reverse=True)
         if not components and total_area:
             components = [(1, int(total_area))]
 
+        # Edge-guided subdivision for large components
+        subdivided: dict[int, np.ndarray] = {}
+        for label, area in components[:8]:
+            component_mask = (labels == label).astype(np.uint8)
+            if area / max(total_area, 1) > 0.30:
+                subdivided[label] = self._subdivide_by_edges(
+                    component_mask, labels, label
+                )
+            else:
+                subdivided[label] = component_mask
+
         paths: dict[str, str] = {}
-        for idx, (label, _) in enumerate(components[:8], start=1):
-            part_mask = (labels == label).astype(np.uint8) * 255
-            path = str(mask_dir / f"part_{idx}_mask.png")
-            Image.fromarray(part_mask).save(path)
-            paths[f"part_{idx}"] = path
+        part_idx = 1
+        for label, _ in components[:8]:
+            sub_mask = subdivided[label]
+            # If subdivision produced multiple sub-regions, save each
+            sub_labels, sub_n = cv2.connectedComponentsWithStats(
+                sub_mask, connectivity=8
+            )
+            for sub_label in range(1, min(sub_n, 5)):
+                sub_component = (sub_labels == sub_label).astype(np.uint8) * 255
+                if sub_component.sum() < 32:
+                    continue
+                path = str(mask_dir / f"part_{part_idx}_mask.png")
+                Image.fromarray(sub_component).save(path)
+                paths[f"part_{part_idx}"] = path
+                part_idx += 1
+            if sub_n <= 1:
+                part_mask = sub_mask * 255
+                path = str(mask_dir / f"part_{part_idx}_mask.png")
+                Image.fromarray(part_mask).save(path)
+                paths[f"part_{part_idx}"] = path
+                part_idx += 1
         return paths
+
+    @staticmethod
+    def _subdivide_by_edges(
+        component_mask: np.ndarray, labels: np.ndarray, label: int
+    ) -> np.ndarray:
+        """Split a large component mask along internal Canny edges."""
+        import cv2
+
+        ys, xs = np.where(component_mask)
+        if len(ys) < 64:
+            return component_mask
+        y1, y2 = int(ys.min()), int(ys.max()) + 1
+        x1, x2 = int(xs.min()), int(xs.max()) + 1
+
+        # Extract the component's bounding box region from the full label map
+        region = (labels[y1:y2, x1:x2] == label).astype(np.uint8) * 255
+
+        # Detect internal edges within this region
+        edges = cv2.Canny(region, 30, 100)
+        # Dilate edges to create cutting lines
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2, 2))
+        edges_dilated = cv2.dilate(edges, kernel, iterations=1)
+
+        # Subtract edges from the component to split it
+        split = region.copy()
+        split[edges_dilated > 0] = 0
+
+        # Only keep the largest resulting fragments (>= 5% of region area)
+        num_labels_sub, sub_labels, sub_stats, _ = cv2.connectedComponentsWithStats(
+            split, connectivity=8
+        )
+        region_area = max(1, int(region.sum() / 255))
+        result = np.zeros_like(component_mask, dtype=np.uint8)
+        for sub_l in range(1, num_labels_sub):
+            sub_area = int(sub_stats[sub_l, cv2.CC_STAT_AREA])
+            if sub_area / region_area >= 0.05:
+                sub_ys, sub_xs = np.where(sub_labels == sub_l)
+                result[y1 + sub_ys, x1 + sub_xs] = 1
+
+        return result if result.any() else component_mask
 
     def _save_material_masks(
         self, img_np: np.ndarray, mask_np: np.ndarray, mask_dir: Path
     ) -> dict[str, str]:
         """Save color/material region masks from product pixels.
 
-        This is a deterministic material-map approximation for the local path:
-        dominant color clusters inside the product mask become material regions
-        consumed by prompt/index/trace layers.
+        Enhancement: dual-space clustering (RGB + LAB) with Gabor texture response
+        for finer material differentiation. LAB-space clusters align with CIEDE2000
+        perceptual distance, and Gabor features separate same-color-different-texture
+        regions (e.g. matte vs glossy surfaces of the same color).
         """
         import cv2
 
         product_mask = mask_np > 0.5
-        pixels = img_np[product_mask]
-        if len(pixels) == 0:
+        pixels_rgb = img_np[product_mask]
+        if len(pixels_rgb) == 0:
             return {}
 
-        k = max(1, min(4, len(pixels) // 200 + 1))
-        sample = pixels.astype(np.float32)
+        # Build feature vector: RGB (3) + LAB (3) + Gabor response (2)
+        img_lab = cv2.cvtColor(img_np, cv2.COLOR_RGB2LAB)
+        pixels_lab = img_lab[product_mask]
+
+        gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        gabor_features = self._gabor_response_map(gray)
+
+        feature_dims = 8  # RGB(3) + LAB(3) + Gabor(2)
+        features = np.zeros((len(pixels_rgb), feature_dims), dtype=np.float32)
+        features[:, 0:3] = pixels_rgb.astype(np.float32) / 255.0
+        features[:, 3:6] = pixels_lab.astype(np.float32) / np.array([100.0, 255.0, 255.0])
+        features[:, 6:8] = np.column_stack(
+            [gabor_features[0][product_mask], gabor_features[1][product_mask]]
+        ).astype(np.float32)
+
+        k = max(2, min(6, len(pixels_rgb) // 150 + 1))
+        sample = features.astype(np.float32)
         criteria = (
             cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER,
-            20,
-            1.0,
+            30,
+            0.1,
         )
         _compactness, labels, centers = cv2.kmeans(
             sample,
             k,
             None,
             criteria,
-            3,
+            5,
             cv2.KMEANS_PP_CENTERS,
         )
 
@@ -190,10 +278,96 @@ class Segmenter:
             mat_mask = (full_labels == int(cluster_id)).astype(np.uint8) * 255
             if mat_mask.sum() == 0:
                 continue
-            r, g, b = centers[int(cluster_id)].astype(int).tolist()
+            r, g, b = centers[int(cluster_id), 0:3].astype(np.float64)
+            r = int(min(255, max(0, r * 255)))
+            g = int(min(255, max(0, g * 255)))
+            b = int(min(255, max(0, b * 255)))
             path = str(mask_dir / f"material_{rank}_{r:02x}{g:02x}{b:02x}.png")
             Image.fromarray(mat_mask).save(path)
             paths[f"material_{rank}"] = path
+
+        # Also save edge/texture region masks
+        edge_paths = self._save_edge_region_masks(gray, mask_np, mask_dir)
+        paths.update(edge_paths)
+        return paths
+
+    @staticmethod
+    def _gabor_response_map(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Compute 2-channel Gabor texture response for material separation.
+
+        Returns two filter responses tuned to different spatial frequencies —
+        low for coarse textures (fabric weave, wood grain) and high for fine
+        textures (metal brushing, smooth plastic specular).
+        """
+        import cv2
+
+        h, w = gray.shape
+        # Normalize gray to [0, 1] range
+        gray_f = gray.astype(np.float32) / 255.0
+
+        # Low-frequency Gabor (coarse textures)
+        kernel_low = cv2.getGaborKernel(
+            (21, 21), sigma=4.0, theta=0, lambd=10.0, gamma=0.5, psi=0
+        )
+        response_low = cv2.filter2D(gray_f, cv2.CV_32F, kernel_low)
+
+        # High-frequency Gabor (fine textures)
+        kernel_high = cv2.getGaborKernel(
+            (11, 11), sigma=2.0, theta=np.pi / 4, lambd=4.0, gamma=0.5, psi=0
+        )
+        response_high = cv2.filter2D(gray_f, cv2.CV_32F, kernel_high)
+
+        return response_low, response_high
+
+    @staticmethod
+    def _save_edge_region_masks(
+        gray: np.ndarray,
+        mask_np: np.ndarray,
+        mask_dir: Path,
+    ) -> dict[str, str]:
+        """Extract high-frequency edge-density regions as auxiliary masks.
+
+        Identifies product regions with concentrated edges (text/logos/seams/
+        surface texture) and saves them as separate mask files for downstream
+        verification and grounding.
+        """
+        import cv2
+
+        product_mask = mask_np > 0.5
+        if not product_mask.any():
+            return {}
+
+        # Compute edge density in local windows
+        edges = cv2.Canny(
+            gray.astype(np.uint8), threshold1=50, threshold2=150
+        ).astype(np.float32)
+        kernel = np.ones((9, 9), dtype=np.float32) / 81.0
+        edge_density = cv2.filter2D(edges, cv2.CV_32F, kernel)
+
+        # High edge-density regions (top 30% within product mask)
+        density_values = edge_density[product_mask]
+        if len(density_values) < 32:
+            return {}
+        threshold = np.percentile(density_values, 70)
+        high_density = (edge_density > threshold) & product_mask
+
+        # Texture regions: moderate edge density (30-70 percentile)
+        mid_low = np.percentile(density_values, 30)
+        texture_regions = (
+            (edge_density > mid_low) & (edge_density <= threshold) & product_mask
+        )
+
+        paths: dict[str, str] = {}
+        if high_density.any():
+            hd_path = str(mask_dir / "edge_high_density.png")
+            Image.fromarray(high_density.astype(np.uint8) * 255).save(hd_path)
+            paths["edge_regions"] = hd_path
+
+        if texture_regions.any():
+            tex_path = str(mask_dir / "texture_regions.png")
+            Image.fromarray(texture_regions.astype(np.uint8) * 255).save(tex_path)
+            paths["texture_regions"] = tex_path
+
         return paths
 
     async def close(self) -> None:

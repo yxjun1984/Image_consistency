@@ -35,9 +35,11 @@ def test_raw_gate_accepts_low_but_sufficient_identity_score() -> None:
 def test_final_confidence_weights_prioritize_pixel_lock_metrics() -> None:
     weights = Verifier._confidence_weights("final")
 
-    assert weights["pixel_altered_ratio"] == 0.40
-    assert weights["delta_e"] == 0.30
-    assert weights["lpips"] == 0.0
+    assert weights["pixel_altered_ratio"] == 0.15
+    assert weights["delta_e"] == 0.20
+    assert weights["dino_similarity"] == 0.30
+    assert weights["lpips"] == 0.10
+    assert weights["ssim"] == 0.25
 
 
 def test_final_scoring_mask_uses_core_product_region() -> None:

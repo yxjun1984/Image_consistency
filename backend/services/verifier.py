@@ -68,6 +68,10 @@ class Verifier:
         strict_pixel_lock: bool = False,
         confidence_threshold: float | None = None,
         verification_stage: str = "final",
+        allow_geometric_alignment: bool = False,
+        allow_product_redraw: bool = False,
+        enforce_scene_integrity: bool = False,
+        product_identity_contract: dict[str, object] | None = None,
     ) -> VerificationResult:
         """Run full verification suite on product region.
 
@@ -108,16 +112,63 @@ class Verifier:
             mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
             mask_bool = mask > 0.5
 
+        geometry: dict[str, object] = {}
+        if (
+            allow_geometric_alignment
+            and verification_stage == "final"
+        ):
+            from backend.services.geometric_product_verifier import (
+                GeometricProductVerifier,
+            )
+
+            candidate_mask = (
+                (mask_bool.astype(np.uint8) * 255)
+                if strict_pixel_lock
+                else self._candidate_mask(
+                    generated_rgb,
+                    reference_mask=mask_bool,
+                )
+            )
+            aligned_generated, alignment = (
+                GeometricProductVerifier().align_candidate_to_reference(
+                    generated_rgb,
+                    (mask_bool.astype(np.uint8) * 255),
+                    candidate_mask,
+                )
+            )
+            geometry = alignment.to_geometry()
+            if not alignment.passed:
+                return VerificationResult(
+                    passed=False,
+                    metrics=[
+                        MetricResult(
+                            name="product_geometry",
+                            value=0.0,
+                            threshold=1.0,
+                            passed=False,
+                            reason=alignment.failure_reason,
+                        )
+                    ],
+                    unaltered_percentage=0.0,
+                    confidence_score=0.0,
+                    confidence_threshold=confidence_threshold,
+                    failure_reason=alignment.failure_reason,
+                    geometry=geometry,
+                )
+            if not self._is_near_identity_alignment(alignment):
+                generated_rgb = aligned_generated
+
         # Crop to product bounding box for accurate metrics
         ys, xs = np.where(mask_bool)
         if len(ys) == 0:
             return VerificationResult(
                 passed=False,
-                metrics=[MetricResult(name="mask_empty", value=0, threshold=0, passed=False)],
-                unaltered_percentage=0.0,
-                confidence_score=0.0,
-                confidence_threshold=confidence_threshold,
-            )
+               metrics=[MetricResult(name="mask_empty", value=0, threshold=0, passed=False)],
+               unaltered_percentage=0.0,
+               confidence_score=0.0,
+               confidence_threshold=confidence_threshold,
+                failure_reason="mask_empty",
+           )
 
         y1, y2 = int(ys.min()), int(ys.max()) + 1
         x1, x2 = int(xs.min()), int(xs.max()) + 1
@@ -132,7 +183,11 @@ class Verifier:
         masked_gen = product_gen.astype(np.float32) * scoring_mask[..., None]
 
         metrics: list[MetricResult] = []
-        confidence_weights = self._confidence_weights(verification_stage)
+        confidence_weights = self._confidence_weights(
+            verification_stage,
+            allow_product_redraw=allow_product_redraw,
+            product_identity_contract=product_identity_contract,
+        )
         ssim_threshold = 0.98 if strict_pixel_lock else 0.95
         delta_e_threshold = 1.5 if strict_pixel_lock else 2.0
         lpips_threshold = 0.03 if strict_pixel_lock else 0.05
@@ -184,21 +239,35 @@ class Verifier:
             )
         )
 
-        # 3. LPIPS
-        try:
-            lpips_val = self._compute_lpips(
-                masked_orig.astype(np.uint8), masked_gen.astype(np.uint8)
-            )
-            metrics.append(
-                MetricResult(
-                    name="lpips",
-                    value=lpips_val,
-                    threshold=lpips_threshold,
-                    passed=lpips_val < lpips_threshold,
-                    weight=confidence_weights.get("lpips", 0.0),
+        # 3. LPIPS — skip when it contributes nothing to the confidence score
+        lpips_weight = confidence_weights.get("lpips", 0.0)
+        if lpips_weight > 0.0:
+            try:
+                lpips_val = self._compute_lpips(
+                    masked_orig.astype(np.uint8), masked_gen.astype(np.uint8)
                 )
-            )
-        except Exception:
+                metrics.append(
+                    MetricResult(
+                        name="lpips",
+                        value=lpips_val,
+                        threshold=lpips_threshold,
+                        passed=lpips_val < lpips_threshold,
+                        weight=lpips_weight,
+                    )
+                )
+            except Exception:
+                metrics.append(
+                    MetricResult(
+                        name="lpips",
+                        value=-1.0,
+                        threshold=lpips_threshold,
+                        passed=True,
+                        available=False,
+                        weight=0.0,
+                        reason="LPIPS unavailable; excluded from confidence score",
+                    )
+                )
+        else:
             metrics.append(
                 MetricResult(
                     name="lpips",
@@ -207,7 +276,7 @@ class Verifier:
                     passed=True,
                     available=False,
                     weight=0.0,
-                    reason="LPIPS unavailable; excluded from confidence score",
+                    reason="LPIPS skipped; weight is 0 in this verification stage",
                 )
             )
 
@@ -266,7 +335,32 @@ class Verifier:
             product_orig, product_gen, product_mask, job_id
         )
 
-        confidence_score = self._confidence_score(metrics, verification_stage)
+        if enforce_scene_integrity and verification_stage == "final":
+            scene_metric = self._scene_integrity_metric(
+                generated_rgb, mask_bool
+            )
+            metrics.append(scene_metric)
+
+        if verification_stage == "final":
+            metrics.extend(
+                self._identity_contract_metrics(product_identity_contract)
+            )
+            # OCR text preservation check for text_logo products (local, zero-token)
+            ocr_metric = self._ocr_preservation_metric(
+                original_path=reference_product_path or original_path,
+                product_mask_path=reference_mask_path or product_mask_path,
+                generated_path=generated_path,
+                product_identity_contract=product_identity_contract,
+            )
+            if ocr_metric is not None:
+                metrics.append(ocr_metric)
+
+        confidence_score = self._confidence_score(
+            metrics,
+            verification_stage,
+            allow_product_redraw=allow_product_redraw,
+            product_identity_contract=product_identity_contract,
+        )
         metrics.append(
             MetricResult(
                 name="product_confidence",
@@ -282,6 +376,9 @@ class Verifier:
             verification_stage,
             confidence_score,
             confidence_threshold,
+            enforce_scene_integrity=enforce_scene_integrity,
+            product_identity_contract=product_identity_contract,
+            allow_product_redraw=allow_product_redraw,
         )
 
         return VerificationResult(
@@ -291,6 +388,8 @@ class Verifier:
             confidence_score=confidence_score,
             confidence_threshold=confidence_threshold,
             diff_heatmap_path=diff_heatmap_path,
+            geometry=geometry,
+            failure_reason=self._failure_reason(passed, metrics),
         )
 
     @staticmethod
@@ -323,13 +422,163 @@ class Verifier:
         return eroded if eroded.any() else product_mask
 
     @staticmethod
+    def _candidate_mask(
+        generated_rgb: np.ndarray,
+        reference_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        h, w = generated_rgb.shape[:2]
+        border = np.concatenate(
+            [
+                generated_rgb[0, :, :],
+                generated_rgb[h - 1, :, :],
+                generated_rgb[:, 0, :],
+                generated_rgb[:, w - 1, :],
+            ],
+            axis=0,
+        )
+        background = np.median(border.astype(np.float32), axis=0)
+        color_distance = np.linalg.norm(
+            generated_rgb.astype(np.float32) - background,
+            axis=2,
+        )
+        mask = (color_distance > 18.0).astype(np.uint8) * 255
+        gray = cv2.cvtColor(generated_rgb, cv2.COLOR_RGB2GRAY)
+        if int(mask.sum()) == 0 and float(gray.mean()) < 80.0:
+            return np.full((h, w), 255, dtype=np.uint8)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(mask)
+        if num_labels <= 1:
+            return np.zeros_like(mask)
+        if reference_mask is not None:
+            best = Verifier._best_reference_like_component(
+                labels,
+                stats,
+                centroids,
+                mask,
+                reference_mask,
+                image_area=h * w,
+            )
+            if best is not None:
+                if best < 0:
+                    return Verifier._reference_window_candidate(mask, reference_mask)
+                return (labels == best).astype(np.uint8) * 255
+        largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        area_ratio = float(stats[largest, cv2.CC_STAT_AREA]) / float(h * w)
+        if area_ratio < 0.005 or area_ratio > 0.9:
+            return np.zeros_like(mask)
+        return (labels == largest).astype(np.uint8) * 255
+
+    @staticmethod
+    def _best_reference_like_component(
+        labels: np.ndarray,
+        stats: np.ndarray,
+        centroids: np.ndarray,
+        foreground_mask: np.ndarray,
+        reference_mask: np.ndarray,
+        *,
+        image_area: int,
+    ) -> int | None:
+        ref = reference_mask.astype(bool)
+        ref_area = int(ref.sum())
+        if ref_area <= 0 or image_area <= 0:
+            return None
+
+        ys, xs = np.where(ref)
+        ref_x, ref_y = float(xs.mean()), float(ys.mean())
+        ref_w = max(1, int(xs.max()) - int(xs.min()) + 1)
+        ref_h = max(1, int(ys.max()) - int(ys.min()) + 1)
+        ref_aspect = ref_w / ref_h
+        diagonal = max(1.0, float(np.hypot(*labels.shape[:2])))
+        best_label: int | None = None
+        best_score = float("inf")
+
+        for label in range(1, stats.shape[0]):
+            area = int(stats[label, cv2.CC_STAT_AREA])
+            area_ratio = area / float(image_area)
+            if area_ratio < 0.005 or area_ratio > 0.9:
+                continue
+
+            x = int(stats[label, cv2.CC_STAT_LEFT])
+            y = int(stats[label, cv2.CC_STAT_TOP])
+            w = max(1, int(stats[label, cv2.CC_STAT_WIDTH]))
+            h = max(1, int(stats[label, cv2.CC_STAT_HEIGHT]))
+            aspect = w / h
+            component = labels == label
+            overlap = float(np.logical_and(component, ref).sum()) / float(ref_area)
+            if overlap > 0.8 and area > ref_area * 1.8:
+                return -1
+            area_delta = abs(np.log(max(area, 1) / float(ref_area)))
+            aspect_delta = abs(np.log(max(aspect, 1e-6) / max(ref_aspect, 1e-6)))
+            cx, cy = centroids[label]
+            center_delta = float(np.hypot(cx - ref_x, cy - ref_y)) / diagonal
+
+            score = area_delta + aspect_delta + center_delta - (2.5 * overlap)
+            if score < best_score:
+                best_score = score
+                best_label = label
+
+        return best_label
+
+    @staticmethod
+    def _reference_window_candidate(
+        foreground_mask: np.ndarray,
+        reference_mask: np.ndarray,
+    ) -> np.ndarray:
+        ref = reference_mask.astype(bool)
+        if not ref.any():
+            return np.zeros_like(foreground_mask)
+
+        ys, xs = np.where(ref)
+        x1, x2 = int(xs.min()), int(xs.max()) + 1
+        y1, y2 = int(ys.min()), int(ys.max()) + 1
+        ref_w = max(1, x2 - x1)
+        ref_h = max(1, y2 - y1)
+        pad_x = max(2, int(round(ref_w * 0.08)))
+        pad_y = max(2, int(round(ref_h * 0.08)))
+
+        h, w = foreground_mask.shape[:2]
+        wx1 = max(0, x1 - pad_x)
+        wx2 = min(w, x2 + pad_x)
+        wy1 = max(0, y1 - pad_y)
+        wy2 = min(h, y2 + pad_y)
+
+        candidate = np.zeros_like(foreground_mask)
+        window = foreground_mask[wy1:wy2, wx1:wx2]
+        if int(window.sum()) == 0:
+            candidate[ref] = 255
+        else:
+            candidate[wy1:wy2, wx1:wx2] = window
+        candidate &= (cv2.dilate(
+            ref.astype(np.uint8),
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+            iterations=1,
+        ) * 255)
+        return candidate
+
+    @staticmethod
+    def _is_near_identity_alignment(alignment: object) -> bool:
+        scale = float(getattr(alignment, "scale", 1.0))
+        rotation = abs(float(getattr(alignment, "rotation_degrees", 0.0)))
+        translation = getattr(alignment, "translation_px", (0.0, 0.0))
+        shift = float(np.hypot(float(translation[0]), float(translation[1])))
+        return abs(scale - 1.0) <= 0.03 and rotation <= 1.0 and shift <= 2.0
+
+    @staticmethod
     def _confidence_score(
         metrics: list[MetricResult],
         verification_stage: str,
+        allow_product_redraw: bool = False,
+        product_identity_contract: dict[str, object] | None = None,
     ) -> float:
         weighted_sum = 0.0
         total_weight = 0.0
-        weights = Verifier._confidence_weights(verification_stage)
+        weights = Verifier._confidence_weights(
+            verification_stage,
+            allow_product_redraw=allow_product_redraw,
+            product_identity_contract=product_identity_contract,
+        )
         for metric in metrics:
             if not metric.available or metric.value < 0:
                 continue
@@ -339,7 +588,7 @@ class Verifier:
             if metric.name in ("ssim", "dino_similarity"):
                 score = max(0.0, min(1.0, metric.value))
             elif metric.name == "delta_e":
-                score = max(0.0, min(1.0, 1.0 - (metric.value / 10.0)))
+                score = max(0.0, min(1.0, 1.0 - (metric.value / 30.0)))
             elif metric.name == "lpips":
                 score = max(0.0, min(1.0, 1.0 - (metric.value / 0.2)))
             elif metric.name == "pixel_altered_ratio":
@@ -353,7 +602,24 @@ class Verifier:
         return float(weighted_sum / total_weight)
 
     @staticmethod
-    def _confidence_weights(verification_stage: str) -> dict[str, float]:
+    def _confidence_weights(
+        verification_stage: str,
+        allow_product_redraw: bool = False,
+        product_identity_contract: dict[str, object] | None = None,
+    ) -> dict[str, float]:
+        """Return per-metric confidence weights, optionally adapted to product_kinds.
+
+        When product_identity_contract is present and contains 'product_kinds',
+        the weights are tuned for the product's physical characteristics:
+        - transparent: DINOv2-heavy (pixels change with refraction)
+        - fuzzy: DINOv2 + pixel (edge pixels are inherently fuzzy)
+        - text_logo: pixel-altered-ratio heavy (text must be exact)
+        - layered: SSIM-heavy (structure matters most)
+        - rigid: SSIM + delta_e heavy (hard surface, colour-critical)
+        - generic: balanced defaults
+
+        Multiple kinds → mean of their weight sets.
+        """
         if verification_stage == "raw":
             return {
                 "ssim": 0.25,
@@ -362,13 +628,82 @@ class Verifier:
                 "dino_similarity": 0.20,
                 "pixel_altered_ratio": 0.15,
             }
-        return {
-            "pixel_altered_ratio": 0.40,
-            "delta_e": 0.30,
-            "ssim": 0.20,
-            "dino_similarity": 0.10,
-            "lpips": 0.0,
+
+        # Per-kind weight tables (final stage)
+        KIND_WEIGHTS: dict[str, dict[str, float]] = {
+            "generic": {
+                "dino_similarity": 0.30,
+                "ssim": 0.25,
+                "delta_e": 0.20,
+                "pixel_altered_ratio": 0.15,
+                "lpips": 0.10,
+            },
+            "transparent": {
+                "dino_similarity": 0.55,
+                "ssim": 0.10,
+                "delta_e": 0.15,
+                "pixel_altered_ratio": 0.15,
+                "lpips": 0.05,
+            },
+            "fuzzy": {
+                "dino_similarity": 0.50,
+                "ssim": 0.10,
+                "delta_e": 0.15,
+                "pixel_altered_ratio": 0.20,
+                "lpips": 0.05,
+            },
+            "text_logo": {
+                "dino_similarity": 0.35,
+                "ssim": 0.15,
+                "delta_e": 0.10,
+                "pixel_altered_ratio": 0.30,
+                "lpips": 0.10,
+            },
+            "layered": {
+                "dino_similarity": 0.30,
+                "ssim": 0.30,
+                "delta_e": 0.15,
+                "pixel_altered_ratio": 0.15,
+                "lpips": 0.10,
+            },
+            "rigid": {
+                "dino_similarity": 0.25,
+                "ssim": 0.30,
+                "delta_e": 0.20,
+                "pixel_altered_ratio": 0.15,
+                "lpips": 0.10,
+            },
         }
+
+        if allow_product_redraw:
+            return {
+                "dino_similarity": 0.55,
+                "ssim": 0.30,
+                "delta_e": 0.15,
+                "lpips": 0.10,
+                "pixel_altered_ratio": 0.0,
+            }
+
+        # Extract product_kinds from contract
+        kinds: list[str] = []
+        if isinstance(product_identity_contract, dict):
+            raw_kinds = product_identity_contract.get("product_kinds")
+            if isinstance(raw_kinds, list):
+                kinds = [
+                    str(k).strip().lower()
+                    for k in raw_kinds
+                    if str(k).strip().lower() in KIND_WEIGHTS
+                ]
+        if not kinds:
+            kinds = ["generic"]
+
+        # Average weights across matched kinds
+        metric_names = ["ssim", "delta_e", "lpips", "dino_similarity", "pixel_altered_ratio"]
+        weights: dict[str, float] = {}
+        for name in metric_names:
+            values = [KIND_WEIGHTS[k][name] for k in kinds]
+            weights[name] = sum(values) / len(values)
+        return weights
 
     @staticmethod
     def _gate_passed(
@@ -376,15 +711,308 @@ class Verifier:
         verification_stage: str,
         confidence_score: float,
         confidence_threshold: float,
+        enforce_scene_integrity: bool = False,
+        product_identity_contract: dict[str, object] | None = None,
+        allow_product_redraw: bool = False,
     ) -> bool:
         if confidence_score < confidence_threshold:
             return False
         if verification_stage == "raw":
             return True
 
-        required = {"ssim", "delta_e", "pixel_altered_ratio"}
+        required = {"ssim", "delta_e"}
+        if not allow_product_redraw:
+            required.add("pixel_altered_ratio")
+        if enforce_scene_integrity:
+            required = required | {"scene_integrity"}
         metric_map = {metric.name: metric for metric in metrics}
+        if isinstance(product_identity_contract, dict) and product_identity_contract:
+            required = required | {
+                metric.name
+                for metric in metrics
+                if metric.name.endswith("_contract") and metric.available
+            }
+            # part_evidence_contract is a hard gate when it exists: if
+            # the contract names parts but verification evidence for them
+            # is missing, the product can't be confirmed consistent.
+            part_evidence_metric = metric_map.get("part_evidence_contract")
+            if part_evidence_metric is not None and part_evidence_metric.available:
+                required.add("part_evidence_contract")
         return all(metric_map.get(name) and metric_map[name].passed for name in required)
+
+    @staticmethod
+    def _failure_reason(passed: bool, metrics: list[MetricResult]) -> str:
+        if passed:
+            return ""
+        failed = [m for m in metrics if not m.passed]
+        if not failed:
+            return "product_confidence_below_threshold"
+        names = ", ".join(m.name for m in failed)
+        return f"failed_metrics:{names}"
+
+    @staticmethod
+    def _scene_integrity_metric(
+        generated_rgb: np.ndarray,
+        product_mask_bool: np.ndarray,
+    ) -> MetricResult:
+        """Reject duplicate products / product-colored artifacts outside the mask.
+
+        Compares the generated image outside a dilated product band against the
+        reference product color. Large connected regions whose pixels stay close
+        to the product's dominant color indicate a second product, a ghost
+        silhouette, or product-colored residue that the product-mask gate cannot
+        see (it only scores inside the mask).
+        """
+        max_ratio = float(settings.scene_integrity_max_outside_product_ratio)
+        h, w = generated_rgb.shape[:2]
+        image_area = max(1, h * w)
+        mask_u8 = product_mask_bool.astype(np.uint8) * 255
+        band_kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (max(7, int(min(h, w) / 16)) | 1,) * 2
+        )
+        protected = cv2.dilate(mask_u8, band_kernel, iterations=1).astype(bool)
+        outside = ~protected
+
+        if not outside.any():
+            return MetricResult(
+                name="scene_integrity",
+                value=1.0,
+                threshold=1.0,
+                passed=True,
+                weight=0.0,
+                reason="entire image is covered by the protected product band",
+            )
+
+        product_pixels = generated_rgb[product_mask_bool].astype(np.float32)
+        if product_pixels.size == 0:
+            return MetricResult(
+                name="scene_integrity",
+                value=1.0,
+                threshold=1.0,
+                passed=True,
+                weight=0.0,
+                reason="empty product mask; skipped scene integrity",
+            )
+        ref_color = np.median(product_pixels, axis=0)
+
+        outside_pixels = generated_rgb[outside].astype(np.float32)
+        color_dist = np.linalg.norm(outside_pixels - ref_color, axis=1)
+        close_mask_flat = color_dist < 30.0
+
+        close_mask = np.zeros((h, w), dtype=np.uint8)
+        close_mask[outside] = close_mask_flat.astype(np.uint8) * 255
+
+        num_labels, _labels, stats, _centroids = cv2.connectedComponentsWithStats(
+            close_mask, connectivity=8
+        )
+        max_outside_ratio = 0.0
+        for label in range(1, num_labels):
+            area = float(stats[label, cv2.CC_STAT_AREA])
+            ratio = area / image_area
+            if ratio > max_outside_ratio:
+                max_outside_ratio = ratio
+
+        passed = max_outside_ratio <= max_ratio
+        return MetricResult(
+            name="scene_integrity",
+            value=float(max_outside_ratio),
+            threshold=max_ratio,
+            passed=passed,
+            weight=0.0,
+            reason=(
+                "no duplicate product outside product mask"
+                if passed
+                else "duplicate product or product-colored artifact outside product mask"
+            ),
+        )
+
+    @staticmethod
+    def _identity_contract_metrics(
+        product_identity_contract: dict[str, object] | None,
+    ) -> list[MetricResult]:
+        if not isinstance(product_identity_contract, dict) or not product_identity_contract:
+            return []
+
+        kinds = Verifier._contract_list(product_identity_contract, "product_kinds")
+        gates = Verifier._contract_list(product_identity_contract, "verification_gates")
+        part_names = Verifier._contract_list(product_identity_contract, "part_names")
+        material_names = Verifier._contract_list(product_identity_contract, "material_names")
+        texture_names = Verifier._contract_list(product_identity_contract, "texture_names")
+        logo_text_regions = Verifier._contract_list(
+            product_identity_contract,
+            "logo_text_regions",
+        )
+        manual_reasons = Verifier._contract_list(
+            product_identity_contract,
+            "manual_confirmation_reasons",
+        )
+        instances = product_identity_contract.get("instances")
+        instance_count = len(instances) if isinstance(instances, list) else 0
+        part_evidence = product_identity_contract.get("part_evidence")
+        part_evidence_items = part_evidence if isinstance(part_evidence, list) else []
+
+        metrics: list[MetricResult] = []
+        if "inventory_count" in gates or "set" in kinds:
+            passed = instance_count > 1 and "set_detected_without_instance_inventory" not in manual_reasons
+            metrics.append(
+                MetricResult(
+                    name="inventory_contract",
+                    value=float(instance_count),
+                    threshold=2.0,
+                    passed=passed,
+                    weight=0.0,
+                    reason=(
+                        "set inventory has per-instance evidence"
+                        if passed
+                        else "set product requires per-instance inventory before generation can be trusted"
+                    ),
+                )
+            )
+
+        if "part_topology" in gates or "layered" in kinds:
+            passed = len(part_names) >= 2 and "layered_product_without_part_inventory" not in manual_reasons
+            metrics.append(
+                MetricResult(
+                    name="layered_part_contract",
+                    value=float(len(part_names)),
+                    threshold=2.0,
+                    passed=passed,
+                    weight=0.0,
+                    reason=(
+                        "layered product has named part/topology evidence"
+                        if passed
+                        else "layered or foldable product requires multiple named parts, slots, hinges, or layers"
+                    ),
+                )
+            )
+
+        if (
+            "part_topology" in gates
+            or "per_instance_identity" in gates
+            or "layered" in kinds
+            or "set" in kinds
+        ) and len(part_names) >= 2:
+            evidence_names = {
+                str(item.get("name") or item.get("part") or "").strip().lower()
+                for item in part_evidence_items
+                if isinstance(item, dict)
+            }
+            missing_parts = [
+                part
+                for part in part_names
+                if part.strip().lower() not in evidence_names
+            ]
+            metrics.append(
+                MetricResult(
+                    name="part_evidence_contract",
+                    value=float(len(part_names) - len(missing_parts)),
+                    threshold=float(len(part_names)),
+                    passed=not missing_parts,
+                    weight=0.0,
+                    reason=(
+                        "all named parts have mask or manual evidence"
+                        if not missing_parts
+                        else "missing part evidence: " + ", ".join(missing_parts)
+                    ),
+                )
+            )
+
+        if "transparency_structure" in gates or "transparent" in kinds:
+            evidence_count = len(material_names) + len(texture_names)
+            metrics.append(
+                MetricResult(
+                    name="transparent_contract",
+                    value=float(evidence_count),
+                    threshold=1.0,
+                    passed=evidence_count >= 1,
+                    weight=0.0,
+                    reason="transparent/translucent material evidence is present",
+                )
+            )
+
+        if "fuzzy_edge_alpha" in gates or "fuzzy" in kinds:
+            evidence_count = len(texture_names) + len(material_names)
+            metrics.append(
+                MetricResult(
+                    name="fuzzy_edge_contract",
+                    value=float(evidence_count),
+                    threshold=1.0,
+                    passed=evidence_count >= 1,
+                    weight=0.0,
+                    reason="fuzzy/fiber texture evidence is present",
+                )
+            )
+
+        if "text_logo_preservation" in gates or "text_logo" in kinds:
+            has_logo_regions = len(logo_text_regions) >= 1
+            metrics.append(
+                MetricResult(
+                    name="text_logo_contract",
+                    value=float(len(logo_text_regions)),
+                    threshold=1.0,
+                    passed=True,
+                    available=has_logo_regions,
+                    weight=0.0,
+                    reason=(
+                        "text/logo regions are explicitly inventoried"
+                        if has_logo_regions
+                        else "text/logo product was inferred, but no explicit text or marking regions were inventoried; skipped as a hard gate"
+                    ),
+                )
+            )
+
+        conflicts = [
+            reason
+            for reason in manual_reasons
+            if reason.startswith("prompt_product_term_conflict:")
+        ]
+        if conflicts:
+            metrics.append(
+                MetricResult(
+                    name="prompt_product_contract",
+                    value=0.0,
+                    threshold=1.0,
+                    passed=False,
+                    weight=0.0,
+                    reason="user prompt contains product terms that conflict with analyzed uploaded product: "
+                    + ", ".join(conflicts),
+                )
+            )
+
+        review_reasons = [
+            reason
+            for reason in manual_reasons
+            if reason
+            and not reason.startswith("prompt_product_term_conflict:")
+            and reason
+            not in {
+                "set_detected_without_instance_inventory",
+                "layered_product_without_part_inventory",
+            }
+        ]
+        if review_reasons:
+            metrics.append(
+                MetricResult(
+                    name="identity_contract_review",
+                    value=0.0,
+                    threshold=1.0,
+                    passed=True,
+                    available=False,
+                    weight=0.0,
+                    reason=", ".join(review_reasons),
+                )
+            )
+        return metrics
+
+    @staticmethod
+    def _contract_list(
+        product_identity_contract: dict[str, object],
+        key: str,
+    ) -> list[str]:
+        value = product_identity_contract.get(key)
+        if not isinstance(value, list):
+            return []
+        return [str(item).strip() for item in value if str(item).strip()]
 
     def _compute_lpips(
         self, img1: np.ndarray, img2: np.ndarray
@@ -479,3 +1107,70 @@ class Verifier:
 
         except Exception:
             return None
+
+    @staticmethod
+    def _ocr_preservation_metric(
+        *,
+        original_path: str,
+        product_mask_path: str,
+        generated_path: str,
+        product_identity_contract: dict[str, object] | None = None,
+    ) -> MetricResult | None:
+        """Run OCR text preservation check (local EasyOCR, zero-token).
+
+        Only activates when the contract contains 'text_logo' or
+        explicit logo_text_regions.  Returns None when skipped.
+        """
+        if not isinstance(product_identity_contract, dict):
+            return None
+        kinds = product_identity_contract.get("product_kinds")
+        logo_regions = product_identity_contract.get("logo_text_regions")
+        if (
+            not isinstance(kinds, list)
+            or "text_logo" not in kinds
+        ) and (
+            not isinstance(logo_regions, list)
+            or not logo_regions
+        ):
+            return None
+
+        try:
+            from backend.services.ocr_check import ocr_text_preservation
+
+            result = ocr_text_preservation(
+                reference_image_path=original_path,
+                reference_mask_path=product_mask_path,
+                generated_image_path=generated_path,
+                product_identity_contract=product_identity_contract,
+            )
+        except Exception:
+            return None
+
+        if not result.get("available") or not result.get("activated"):
+            return MetricResult(
+                name="ocr_preservation",
+                value=1.0,
+                threshold=1.0,
+                passed=True,
+                available=result.get("available", False),
+                weight=0.0,
+                reason=result.get("reason", "OCR skipped"),
+            )
+
+        passed = bool(result.get("passed", True))
+        missing = result.get("missing_in_generated", [])
+        added = result.get("added_in_generated", [])
+        score = 0.0 if not passed else 1.0
+
+        return MetricResult(
+            name="ocr_preservation",
+            value=float(score),
+            threshold=1.0,
+            passed=passed,
+            weight=0.0,
+            reason=(
+                "text preserved"
+                if passed
+                else f"OCR mismatch: missing={missing}, added={added}"
+            ),
+        )

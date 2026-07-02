@@ -19,8 +19,17 @@ from typing import Any
 
 import httpx
 from PIL import Image
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from backend.config import settings
+
+
+def _is_retryable_physical_error(exc: BaseException) -> bool:
+    if isinstance(exc, (httpx.TimeoutException, httpx.ConnectError, httpx.TransportError)):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code == 429 or exc.response.status_code >= 500
+    return False
 
 
 class PhysicalPipelineConfigurationError(RuntimeError):
@@ -174,6 +183,38 @@ class PhysicalModelPipelineClient:
         style: str = "vivid",
     ) -> bytes:
         """Generate scene/background with physical identity-lock constraints."""
+        return await self._generate_with_retry(
+            prompt=prompt,
+            size=size,
+            reference_image_path=reference_image_path,
+            product_mask_path=product_mask_path,
+            product_layer_path=product_layer_path,
+            control_signal_paths=control_signal_paths,
+            material_map_paths=material_map_paths,
+            part_relations=part_relations,
+            quality=quality,
+            style=style,
+        )
+
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=2, max=30),
+        retry=retry_if_exception(_is_retryable_physical_error),
+    )
+    async def _generate_with_retry(
+        self,
+        *,
+        prompt: str,
+        size: str,
+        reference_image_path: str,
+        product_mask_path: str,
+        product_layer_path: str,
+        control_signal_paths: dict[str, str],
+        material_map_paths: dict[str, str],
+        part_relations: list[dict[str, Any]],
+        quality: str,
+        style: str,
+    ) -> bytes:
         client = await self._get_client()
         width, height = self._parse_size(size)
         payload = {
@@ -213,8 +254,11 @@ class PhysicalModelPipelineClient:
                 "masked_diffusion": {
                     "enabled": True,
                     "locked_region": "product_mask",
+                    "editable_region": "inverse_product_mask",
                     "source_pixels": "product_layer",
                     "preserve_product_latents_each_step": True,
+                    "restore_product_latents_after_each_step": True,
+                    "denoise_locked_region": False,
                     "allow_background_regeneration": True,
                 },
                 "background_exclusion": {
@@ -226,10 +270,14 @@ class PhysicalModelPipelineClient:
                     "forbid_reflections_or_alternate_views": True,
                     "clean_product_placement_halo": True,
                 },
-                "post_composite_pixel_lock": True,
+                "post_composite_pixel_lock": False,
             },
         }
-        response = await client.post(settings.physical_generate_endpoint, json=payload)
+        response = await client.post(
+            settings.physical_generate_endpoint,
+            json=payload,
+            timeout=settings.physical_generation_timeout_s,
+        )
         response.raise_for_status()
         data = response.json()
         return self._extract_generated_bytes(data)

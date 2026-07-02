@@ -7,7 +7,8 @@ Run separately from the product API:
 This service implements the HTTP contract used by PhysicalModelPipelineClient.
 Segmentation/control endpoints provide deterministic local preprocessing. The
 generation endpoint requires a real Diffusers SDXL inpaint deployment and uses
-per-step product-mask latent restoration plus final product pixel lock.
+per-step product-mask latent restoration. Final pixel paste-back is optional
+and disabled by the main physical-consistency path.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from __future__ import annotations
 import base64
 import importlib.util
 import io
+import logging
 import os
 import sys
 from dataclasses import dataclass
@@ -27,11 +29,14 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from PIL import Image
 from dotenv import load_dotenv
+from starlette.concurrency import run_in_threadpool
 
 
 load_dotenv()
 
 app = FastAPI(title="ProductGen Strict Diffusers Service", version="0.1.0")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+logger = logging.getLogger(__name__)
 
 
 def _looks_like_local_path(value: str) -> bool:
@@ -42,6 +47,17 @@ def _looks_like_local_path(value: str) -> bool:
         or "\\" in value
         or len(path.parts) > 2
     )
+
+
+def _resolve_local_model_path(value: str) -> str:
+    if not value:
+        return ""
+    if not _looks_like_local_path(value):
+        return value
+    path = Path(value)
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    return str(path.resolve())
 
 
 class ImagePayload(BaseModel):
@@ -224,11 +240,15 @@ async def controls(req: ControlsRequest) -> dict[str, Any]:
 async def generate(req: GenerateRequest) -> dict[str, Any]:
     try:
         engine = StrictDiffusionEngine.from_env(req.model)
-        output = engine.generate(req)
+        output = await run_in_threadpool(engine.generate, req)
     except StrictDiffusionUnavailable as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        detail = str(exc).strip() or "Strict diffusion runtime is unavailable."
+        logger.warning("Strict diffusion unavailable: %s", detail)
+        raise HTTPException(status_code=503, detail=detail) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        detail = str(exc).strip() or "Strict diffusion generation failed."
+        logger.exception("Strict diffusion generation failed: %s", detail)
+        raise HTTPException(status_code=500, detail=detail) from exc
     return {"image": _encode_image(output)}
 
 
@@ -278,6 +298,8 @@ class StrictDiffusionEngine:
     model_id: str
     controlnet_ids: dict[str, str]
     ip_adapter_path: str
+    ip_adapter_subfolder: str = "sdxl_models"
+    ip_adapter_weight_name: str = "ip-adapter_sdxl.safetensors"
     device: str = "cuda"
 
     @classmethod
@@ -286,13 +308,28 @@ class StrictDiffusionEngine:
         if not model_id:
             raise StrictDiffusionUnavailable("STRICT_DIFFUSION_MODEL_ID is not set.")
         return cls(
-            model_id=model_id,
+            model_id=_resolve_local_model_path(model_id),
             controlnet_ids={
-                "canny": os.getenv("STRICT_CONTROLNET_CANNY", ""),
-                "depth": os.getenv("STRICT_CONTROLNET_DEPTH", ""),
-                "normal": os.getenv("STRICT_CONTROLNET_NORMAL", ""),
+                "canny": _resolve_local_model_path(
+                    os.getenv("STRICT_CONTROLNET_CANNY", "")
+                ),
+                "depth": _resolve_local_model_path(
+                    os.getenv("STRICT_CONTROLNET_DEPTH", "")
+                ),
+                "normal": _resolve_local_model_path(
+                    os.getenv("STRICT_CONTROLNET_NORMAL", "")
+                ),
             },
-            ip_adapter_path=os.getenv("STRICT_IP_ADAPTER_PATH", ""),
+            ip_adapter_path=_resolve_local_model_path(
+                os.getenv("STRICT_IP_ADAPTER_PATH", "")
+            ),
+            ip_adapter_subfolder=os.getenv(
+                "STRICT_IP_ADAPTER_SUBFOLDER", "sdxl_models"
+            ),
+            ip_adapter_weight_name=os.getenv(
+                "STRICT_IP_ADAPTER_WEIGHT_NAME",
+                "ip-adapter_sdxl.safetensors",
+            ),
             device=os.getenv("STRICT_DIFFUSION_DEVICE", "cuda"),
         )
 
@@ -300,7 +337,6 @@ class StrictDiffusionEngine:
         import torch
 
         self.ensure_available(torch_mod=torch)
-        from diffusers import StableDiffusionXLInpaintPipeline
 
         width = int(req.size.get("width", 1024))
         height = int(req.size.get("height", 1024))
@@ -309,17 +345,20 @@ class StrictDiffusionEngine:
         mask = _decode_image(req.product_mask).convert("L").resize((width, height))
         mask_np = (np.array(mask) > 127).astype(np.uint8) * 255
         inpaint_base = self._make_product_anchored_inpaint_base(product_layer, mask_np)
+        active_controlnet_names = self._active_controlnet_names(req)
 
-        pipe = StableDiffusionXLInpaintPipeline.from_pretrained(
-            self.model_id,
+        pipe = self._build_pipeline(
             torch_dtype=torch.float16 if self.device == "cuda" else torch.float32,
-            variant="fp16" if self.device == "cuda" else None,
-            use_safetensors=True,
-            local_files_only=True,
-        ).to(self.device)
+            controlnet_names=active_controlnet_names,
+        )
 
-        if self.ip_adapter_path:
-            pipe.load_ip_adapter(self.ip_adapter_path)
+        ip_adapter_enabled = self._ip_adapter_available()
+        if ip_adapter_enabled:
+            pipe.load_ip_adapter(
+                self.ip_adapter_path,
+                subfolder=self.ip_adapter_subfolder,
+                weight_name=self.ip_adapter_weight_name,
+            )
             pipe.set_ip_adapter_scale(1.0)
 
         product_latents = self._encode_latents(pipe, product_layer)
@@ -333,21 +372,150 @@ class StrictDiffusionEngine:
             callback_kwargs["latents"] = latent_mask * locked + (1.0 - latent_mask) * latents
             return callback_kwargs
 
-        result = pipe(
-            prompt=self._scene_integrated_prompt(req.prompt),
-            image=inpaint_base,
-            mask_image=Image.fromarray(np.where(mask_np > 0, 0, 255).astype(np.uint8)),
-            ip_adapter_image=reference if self.ip_adapter_path else None,
+        generation_kwargs: dict[str, Any] = {
+            "prompt": self._scene_integrated_prompt(req.prompt),
+            "image": inpaint_base,
+            "mask_image": Image.fromarray(np.where(mask_np > 0, 0, 255).astype(np.uint8)),
+            "ip_adapter_image": reference if ip_adapter_enabled else None,
+            "width": width,
+            "height": height,
+            "num_inference_steps": self._inference_steps(),
+            "guidance_scale": float(os.getenv("STRICT_DIFFUSION_GUIDANCE", "6.0")),
+            "callback_on_step_end": lock_product_latents,
+            "callback_on_step_end_tensor_inputs": ["latents"],
+        }
+        control_images = self._control_images(
+            req,
             width=width,
             height=height,
-            num_inference_steps=int(os.getenv("STRICT_DIFFUSION_STEPS", "30")),
-            guidance_scale=float(os.getenv("STRICT_DIFFUSION_GUIDANCE", "6.0")),
-            callback_on_step_end=lock_product_latents,
-            callback_on_step_end_tensor_inputs=["latents"],
+            controlnet_names=active_controlnet_names,
+        )
+        if control_images:
+            generation_kwargs["control_image"] = control_images
+            generation_kwargs["controlnet_conditioning_scale"] = (
+                self._controlnet_conditioning_scale(
+                    req,
+                    controlnet_names=active_controlnet_names,
+                )
+            )
+
+        result = pipe(
+            **generation_kwargs,
         )
 
         generated = result.images[0].convert("RGB")
-        return self._post_pixel_lock_with_scene_integration(generated, product_layer, mask_np)
+        return self._finalize_generated_image(
+            generated,
+            product_layer,
+            mask_np,
+            constraints=req.constraints,
+        )
+
+    def _build_pipeline(
+        self,
+        torch_dtype: Any,
+        controlnet_names: list[str] | None = None,
+    ) -> Any:
+        controlnet_names = controlnet_names or list(self._available_controlnet_ids())
+        if controlnet_names:
+            from diffusers import (
+                StableDiffusionXLControlNetInpaintPipeline,
+            )
+
+            pipe = StableDiffusionXLControlNetInpaintPipeline.from_pretrained(
+                self.model_id,
+                controlnet=self._load_controlnets(torch_dtype, controlnet_names),
+                torch_dtype=torch_dtype,
+                variant="fp16" if self.device == "cuda" else None,
+                use_safetensors=True,
+                local_files_only=True,
+            )
+        else:
+            from diffusers import StableDiffusionXLInpaintPipeline
+
+            pipe = StableDiffusionXLInpaintPipeline.from_pretrained(
+                self.model_id,
+                torch_dtype=torch_dtype,
+                variant="fp16" if self.device == "cuda" else None,
+                use_safetensors=True,
+                local_files_only=True,
+            )
+        return pipe.to(self.device)
+
+    def _configured_controlnet_ids(self) -> dict[str, str]:
+        return {
+            name: model_id
+            for name, model_id in self.controlnet_ids.items()
+            if str(model_id or "").strip()
+        }
+
+    def _available_controlnet_ids(self) -> dict[str, str]:
+        return {
+            name: model_id
+            for name, model_id in self._configured_controlnet_ids().items()
+            if Path(model_id).exists()
+        }
+
+    def _ip_adapter_weight_path(self) -> Path:
+        return Path(self.ip_adapter_path) / self.ip_adapter_subfolder / self.ip_adapter_weight_name
+
+    def _ip_adapter_available(self) -> bool:
+        return (
+            bool(str(self.ip_adapter_path or "").strip())
+            and Path(self.ip_adapter_path).exists()
+            and self._ip_adapter_weight_path().exists()
+        )
+
+    def _load_controlnets(self, torch_dtype: Any, controlnet_names: list[str]) -> list[Any]:
+        from diffusers import ControlNetModel
+
+        available = self._available_controlnet_ids()
+        return [
+            ControlNetModel.from_pretrained(
+                available[name],
+                torch_dtype=torch_dtype,
+                local_files_only=True,
+            )
+            for name in controlnet_names
+            if name in available
+        ]
+
+    @staticmethod
+    def _inference_steps() -> int:
+        return int(os.getenv("STRICT_DIFFUSION_STEPS", "10"))
+
+    def _control_images(
+        self,
+        req: GenerateRequest,
+        *,
+        width: int,
+        height: int,
+        controlnet_names: list[str] | None = None,
+    ) -> list[Image.Image]:
+        images: list[Image.Image] = []
+        for name in controlnet_names or self._active_controlnet_names(req):
+            payload = req.controls.get(name)
+            images.append(_decode_image(payload).resize((width, height)))
+        return images
+
+    def _active_controlnet_names(self, req: GenerateRequest) -> list[str]:
+        available = self._available_controlnet_ids()
+        return [name for name in available if name in req.controls]
+
+    def _controlnet_conditioning_scale(
+        self,
+        req: GenerateRequest,
+        controlnet_names: list[str] | None = None,
+    ) -> list[float]:
+        controlnet_constraints = req.constraints.get("controlnets", {})
+        scales: list[float] = []
+        for name in controlnet_names or self._active_controlnet_names(req):
+            item = controlnet_constraints.get(name, {})
+            if item.get("enabled", True) is False:
+                scales.append(0.0)
+                continue
+            scales.append(float(item.get("weight", 1.0)))
+        return scales
 
     def health(self) -> dict[str, Any]:
         checks = self._availability_checks()
@@ -355,7 +523,41 @@ class StrictDiffusionEngine:
             "status": "ok" if all(item["ok"] for item in checks.values()) else "unavailable",
             "model_id": self.model_id,
             "device": self.device,
+            "capabilities": self._capabilities(),
             "checks": checks,
+        }
+
+    def _capabilities(self) -> dict[str, Any]:
+        controlnets: dict[str, dict[str, Any]] = {}
+        for name, model_id in self.controlnet_ids.items():
+            configured = bool(str(model_id or "").strip())
+            available = configured and Path(model_id).exists()
+            item: dict[str, Any] = {
+                "configured": configured,
+                "available": available,
+                "enabled": configured and available,
+            }
+            if configured:
+                item["path"] = model_id
+            controlnets[name] = item
+
+        ip_configured = bool(str(self.ip_adapter_path or "").strip())
+        ip_available = self._ip_adapter_available()
+        ip_adapter: dict[str, Any] = {
+            "configured": ip_configured,
+            "available": ip_available,
+            "enabled": ip_configured and ip_available,
+        }
+        if ip_configured:
+            ip_adapter["path"] = self.ip_adapter_path
+            ip_adapter["subfolder"] = self.ip_adapter_subfolder
+            ip_adapter["weight_name"] = self.ip_adapter_weight_name
+            ip_adapter["weight_path"] = str(self._ip_adapter_weight_path())
+
+        return {
+            "controlnets": controlnets,
+            "ip_adapter": ip_adapter,
+            "post_composite_pixel_lock_default": False,
         }
 
     def ensure_available(self, torch_mod: Any | None = None) -> None:
@@ -425,6 +627,43 @@ class StrictDiffusionEngine:
                 )
             ),
         }
+        configured_controlnets = self._configured_controlnet_ids()
+        missing_controlnets = [
+            f"{name}={model_id}"
+            for name, model_id in configured_controlnets.items()
+            if not Path(model_id).exists()
+        ]
+        checks["controlnet_cache"] = {
+            "ok": not missing_controlnets,
+            "detail": (
+                "Configured ControlNet paths are available"
+                if configured_controlnets and not missing_controlnets
+                else (
+                    "No ControlNet paths configured; strict generation will use base inpaint without structural ControlNet locking."
+                    if not configured_controlnets
+                    else "Missing configured ControlNet local paths: "
+                    + "; ".join(missing_controlnets)
+                )
+            ),
+        }
+        ip_configured = bool(str(self.ip_adapter_path or "").strip())
+        ip_weight_path = self._ip_adapter_weight_path()
+        checks["ip_adapter_cache"] = {
+            "ok": (not ip_configured) or self._ip_adapter_available(),
+            "detail": (
+                f"Using local IP-Adapter weight: {ip_weight_path}"
+                if ip_configured and self._ip_adapter_available()
+                else (
+                    "No IP-Adapter path configured; reference appearance adapter is disabled."
+                    if not ip_configured
+                    else (
+                        f"IP-Adapter weight does not exist: {ip_weight_path}. "
+                        "Check STRICT_IP_ADAPTER_PATH, STRICT_IP_ADAPTER_SUBFOLDER, "
+                        "and STRICT_IP_ADAPTER_WEIGHT_NAME."
+                    )
+                )
+            ),
+        }
         return checks
 
     def _encode_latents(self, pipe: Any, image: Image.Image) -> Any:
@@ -449,8 +688,9 @@ class StrictDiffusionEngine:
 
     @staticmethod
     def _scene_integrated_prompt(prompt: str) -> str:
+        scene_prompt = StrictDiffusionEngine._diffusion_scene_prompt(prompt)
         return (
-            f"{prompt}\n\n"
+            f"{scene_prompt}\n\n"
             "Scene integration requirements: generate the environment around the fixed product "
             "as if the product is physically present in the scene. Add natural contact shadow, "
             "ambient occlusion, surface grounding, perspective-consistent floor or support plane, "
@@ -460,6 +700,51 @@ class StrictDiffusionEngine:
             "products, alternate product views, packaging, accessories, loose parts, reflections, "
             "labels, product-like props, or hallucinated product details in the background."
         )
+
+    @staticmethod
+    def _diffusion_scene_prompt(prompt: str, max_words: int = 70) -> str:
+        lines = [line.strip() for line in prompt.splitlines()]
+        selected: list[str] = []
+        capture_personalized = False
+        capture_intent = False
+        intent_prefixes = (
+            "setting:",
+            "composition:",
+            "style:",
+            "required subjects:",
+            "required actions:",
+            "scene requirements:",
+        )
+
+        for line in lines:
+            if not line:
+                continue
+            lower = line.lower()
+            if line.startswith("#"):
+                capture_personalized = lower.startswith("# personalized prompt")
+                capture_intent = lower.startswith("# user prompt intent")
+                continue
+            if capture_personalized:
+                selected.append(line)
+                capture_personalized = False
+                continue
+            if capture_intent and lower.startswith(intent_prefixes):
+                selected.append(line)
+
+        if not selected:
+            selected = [
+                line
+                for line in lines
+                if line and not line.startswith("#") and "prompt" not in line.lower()
+            ][:3]
+        if not selected:
+            selected = ["natural product lifestyle scene"]
+
+        text = " ".join(selected)
+        words = text.split()
+        if len(words) > max_words:
+            text = " ".join(words[:max_words])
+        return text
 
     @staticmethod
     def _make_product_anchored_inpaint_base(
@@ -479,6 +764,23 @@ class StrictDiffusionEngine:
         mask = mask_np > 127
         base[mask] = product_np[mask]
         return Image.fromarray(base)
+
+    @classmethod
+    def _finalize_generated_image(
+        cls,
+        generated: Image.Image,
+        product_layer: Image.Image,
+        mask_np: np.ndarray,
+        *,
+        constraints: dict[str, Any],
+    ) -> Image.Image:
+        if constraints.get("post_composite_pixel_lock", False):
+            return cls._post_pixel_lock_with_scene_integration(
+                generated,
+                product_layer,
+                mask_np,
+            )
+        return generated.convert("RGB")
 
     @staticmethod
     def _post_pixel_lock(generated: Image.Image, product_layer: Image.Image, mask_np: np.ndarray) -> Image.Image:

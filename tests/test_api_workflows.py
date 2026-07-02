@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 import httpx
+import numpy as np
+from PIL import Image
 
 from backend.main import app
 from backend.models.job import JobStatus
@@ -18,6 +20,13 @@ from backend.services.orchestrator import orchestrator
 
 def _client() -> TestClient:
     return TestClient(app)
+
+
+def _make_mask(path, *, start: int = 10, end: int = 70) -> str:
+    mask = np.zeros((100, 100), dtype=np.uint8)
+    mask[start:end, start:end] = 255
+    Image.fromarray(mask).save(path)
+    return str(path)
 
 
 def test_upload_rejects_unsupported_file_type() -> None:
@@ -69,6 +78,21 @@ def test_generation_rejects_invalid_mode() -> None:
     assert response.json()["detail"] == "Invalid generation mode: fake"
 
 
+def test_generation_rejects_invalid_anchor_lock_mode() -> None:
+    job_id = orchestrator.create_job([])
+    job = orchestrator.get_job(job_id)
+    assert job is not None
+    job.update(status=JobStatus.ANALYZED)
+
+    response = _client().post(
+        f"/api/generate/{job_id}",
+        json={"anchor_lock_mode": "floating"},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Invalid anchor lock mode: floating"
+
+
 def test_generation_accepts_composite_compatibility_mode() -> None:
     job_id = orchestrator.create_job([])
     job = orchestrator.get_job(job_id)
@@ -82,6 +106,70 @@ def test_generation_accepts_composite_compatibility_mode() -> None:
 
     assert response.status_code == 200
     assert response.json()["mode"] == "composite"
+
+
+def test_generation_accepts_rigid_anchor_lock_mode() -> None:
+    job_id = orchestrator.create_job([])
+    job = orchestrator.get_job(job_id)
+    assert job is not None
+    job.update(status=JobStatus.ANALYZED)
+
+    response = _client().post(
+        f"/api/generate/{job_id}",
+        json={"mode": "composite", "anchor_lock_mode": "rigid"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["anchor_lock_mode"] == "rigid"
+
+
+def test_generation_accepts_physical_consistency_mode() -> None:
+    job_id = orchestrator.create_job([])
+    job = orchestrator.get_job(job_id)
+    assert job is not None
+    job.update(status=JobStatus.ANALYZED)
+
+    response = _client().post(
+        f"/api/generate/{job_id}",
+        json={
+            "mode": "physical_consistency",
+            "strictness": "physical_consistency",
+            "confidence_threshold": 0.98,
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["mode"] == "physical_consistency"
+    assert payload["strictness"] == "physical_consistency"
+    assert payload["confidence_threshold"] == 0.98
+
+
+def test_generation_accepts_utf8_json_body_prompt() -> None:
+    job_id = orchestrator.create_job([])
+    job = orchestrator.get_job(job_id)
+    assert job is not None
+    job.update(status=JobStatus.ANALYZED)
+
+    prompt = "鞋柜里满是Adjustable Shoe Rack，鞋子摆放有序，第一层是一只皮鞋"
+    response = _client().post(
+        f"/api/generate/{job_id}",
+        json={
+            "template_type": "scene",
+            "scene_id": "lifestyle_home",
+            "platform_id": "detail_1200",
+            "style_prompt": prompt,
+            "mode": "composite",
+            "strictness": "pixel_lock",
+            "confidence_threshold": 0.98,
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["style_prompt"] == prompt
+    assert payload["scene_id"] == "lifestyle_home"
+    assert payload["platform_id"] == "detail_1200"
 
 
 def test_generation_rejects_invalid_confidence_threshold() -> None:
@@ -151,6 +239,149 @@ def test_analysis_response_includes_object_inventory_and_image_relationships() -
     assert "not duplicate products" in analysis["image_relationships"][0]["generation_relevance"]
 
 
+def test_analysis_response_includes_identity_contract_and_anchor_candidates() -> None:
+    job_id = orchestrator.create_job(["front.png", "detail.png"])
+    job = orchestrator.get_job(job_id)
+    assert job is not None
+    job.update(
+        status=JobStatus.ANALYZED,
+        product_profile=ProductProfile(product_type="foldable phone stand"),
+        all_mask_paths=[{"product": "front-mask.png"}, {"product": "detail-mask.png"}],
+        mask_paths={"product": "front-mask.png", "anchor_source_index": 1},
+        product_identity_contract={
+            "product_kinds": ["layered"],
+            "part_names": ["single panel"],
+            "manual_confirmation_reasons": [
+                "layered_product_without_part_inventory"
+            ],
+            "requires_manual_confirmation": True,
+        },
+    )
+
+    response = _client().get(f"/api/analysis/{job_id}")
+
+    assert response.status_code == 200
+    analysis = response.json()["analysis"]
+    assert analysis["product_identity_contract"]["product_kinds"] == ["layered"]
+    assert analysis["anchor_candidates"][1]["selected"] is True
+    assert analysis["anchor_integrity"]["passed"] is False
+
+
+def test_identity_contract_patch_saves_manual_override_and_recomputes_risks() -> None:
+    from pathlib import Path as P
+    import tempfile
+
+    d = P(tempfile.mkdtemp())
+    m1 = d / "front-mask.png"
+    m2 = d / "detail-mask.png"
+    # Create masks with realistic coverage (25% — within 12-92% range)
+    mask = np.zeros((100, 100), dtype=np.uint8)
+    mask[25:75, 25:75] = 255
+    Image.fromarray(mask).save(m1)
+    Image.fromarray(mask).save(m2)
+    job_id = orchestrator.create_job([str(m1), str(m2)])
+    job = orchestrator.get_job(job_id)
+    assert job is not None
+    job.update(
+        status=JobStatus.ANALYZED,
+        product_profile=ProductProfile(product_type="foldable phone stand"),
+        all_mask_paths=[{"product": str(m1), "parts": {"base_plate": str(m1)}}, {"product": str(m2)}],
+        mask_paths={"product": str(m1), "anchor_source_index": 0},
+        product_identity_contract={
+            "product_kinds": ["layered"],
+            "part_names": ["single panel"],
+            "instances": [{"id": "primary_product", "name": "phone stand"}],
+            "manual_confirmation_reasons": [
+                "layered_product_without_part_inventory"
+            ],
+            "requires_manual_confirmation": True,
+        },
+    )
+
+    response = _client().patch(
+        f"/api/jobs/{job_id}/identity-contract",
+        json={
+            "anchor_source_index": 1,
+            "product_kinds": ["layered"],
+            "part_names": ["base plate", "hinged support arm"],
+            "instances": [
+                {"id": "primary", "name": "phone stand", "role": "lock_primary_product"}
+            ],
+            "allows_repeated_instances": False,
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["product_identity_contract"]["part_names"] == [
+        "base plate",
+        "hinged support arm",
+    ]
+    assert payload["product_identity_contract"]["requires_manual_confirmation"] is False
+    assert payload["product_identity_contract_override"]["anchor_source_index"] == 1
+    assert payload["product_identity_contract_override"]["anchor_mask_path"].endswith("detail-mask.png")
+    # part_masks_missing and layered_product_without_part_inventory are both critical,
+    # and detail.png has no part masks -> passed stays False.
+    assert payload["anchor_integrity"]["passed"] is False
+    detail_codes = {d["code"] for d in payload["anchor_integrity"].get("reasons_detail", [])}
+    assert "part_evidence_missing" in detail_codes
+    # part_masks_missing and layered_product_without_part_inventory should be critical
+    for detail in payload["anchor_integrity"]["reasons_detail"]:
+        if detail["code"] == "part_masks_missing":
+            assert detail["severity"] == "critical"
+        if detail["code"] == "part_evidence_missing":
+            assert detail["severity"] == "warning"
+
+
+def test_analysis_anchor_integrity_uses_real_mask_and_part_evidence(tmp_path) -> None:
+    image_path = tmp_path / "front.png"
+    Image.new("RGB", (100, 100), (255, 255, 255)).save(image_path)
+    partial_mask = _make_mask(tmp_path / "partial.png", start=40, end=50)
+    full_mask = _make_mask(tmp_path / "full.png", start=20, end=80)
+
+    job_id = orchestrator.create_job([str(image_path)])
+    job = orchestrator.get_job(job_id)
+    assert job is not None
+    job.update(
+        status=JobStatus.ANALYZED,
+        product_profile=ProductProfile(product_type="foldable phone stand"),
+        all_mask_paths=[{"product": partial_mask, "parts": {}}],
+        mask_paths={"product": partial_mask, "anchor_source_index": 0},
+        product_identity_contract={
+            "product_kinds": ["layered"],
+            "verification_gates": ["part_topology"],
+            "part_names": ["base plate", "hinged support arm"],
+            "manual_confirmation_reasons": [],
+        },
+    )
+
+    response = _client().get(f"/api/analysis/{job_id}")
+
+    assert response.status_code == 200
+    integrity = response.json()["analysis"]["anchor_integrity"]
+    assert integrity["passed"] is False
+    assert "anchor_mask_coverage_too_small" in integrity["reasons"]
+    assert "part_masks_missing" in integrity["reasons"]
+
+    response = _client().patch(
+        f"/api/jobs/{job_id}/identity-contract",
+        json={
+            "anchor_source_index": 0,
+            "part_names": ["base plate", "hinged support arm"],
+            "part_evidence": [
+                {"name": "base plate", "mask_path": full_mask},
+                {"name": "hinged support arm", "mask_path": full_mask},
+            ],
+            "manual_confirmation_reasons": ["manual_part_confirmation"],
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["product_identity_contract"]["part_evidence"][0]["name"] == "base plate"
+    assert "part_evidence_missing" not in payload["anchor_integrity"]["reasons"]
+
+
 def test_completed_results_include_generation_and_verification_payload() -> None:
     job_id = orchestrator.create_job(["source.png"])
     job = orchestrator.get_job(job_id)
@@ -214,6 +445,85 @@ def test_completed_results_include_generation_and_verification_payload() -> None
     assert payload["scene_verification"]["score"] == 0.86
 
 
+def test_results_include_product_geometry_failure_reason() -> None:
+    from backend.models.job import Job
+    from backend.services.result_serializer import ResultSerializer
+
+    job = Job(job_id="job1", image_paths=["source.png"])
+    job.update(
+        status=JobStatus.COMPLETED,
+        output_image_path="storage/outputs/job1/final_output.png",
+        verification_report=VerificationResult(
+            passed=False,
+            metrics=[MetricResult("product_confidence", 0.2, 0.98, False)],
+            confidence_score=0.2,
+            confidence_threshold=0.98,
+            failure_reason="geometry_out_of_policy",
+            geometry={
+                "scale": 1.8,
+                "rotation_degrees": 12.0,
+                "translation_px": [20.0, 30.0],
+            },
+        ),
+    )
+
+    payload = ResultSerializer().serialize(job)
+
+    assert payload["verification"]["failure_reason"] == "geometry_out_of_policy"
+    assert payload["verification"]["geometry"]["scale"] == 1.8
+
+
+def test_generation_status_includes_failed_verification_diagnostics() -> None:
+    job_id = orchestrator.create_job(["source.png"])
+    job = orchestrator.get_job(job_id)
+    assert job is not None
+    job.update(
+        status=JobStatus.FAILED,
+        error="Generated final product confidence 0.000 is below threshold 0.980",
+        raw_generated_path="storage/outputs/job1/candidate_output.png",
+        verification_report=VerificationResult(
+            passed=False,
+            metrics=[
+                MetricResult(
+                    "product_geometry",
+                    0.0,
+                    1.0,
+                    False,
+                    reason="geometry_out_of_policy",
+                )
+            ],
+            confidence_score=0.0,
+            confidence_threshold=0.98,
+            failure_reason="geometry_out_of_policy",
+            geometry={"candidate_area_ratio": 0.87},
+        ),
+    )
+
+    response = _client().get(f"/api/status/{job_id}")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["verification"]["failure_reason"] == "geometry_out_of_policy"
+    assert payload["verification"]["geometry"]["candidate_area_ratio"] == 0.87
+    assert payload["verification"]["metrics"]["product_geometry"] == 0.0
+    assert payload["candidate_image"] == "/api/download/job1/candidate_output.png"
+
+
+def test_generation_status_never_returns_empty_error_for_failed_job() -> None:
+    job_id = orchestrator.create_job(["source.png"])
+    job = orchestrator.get_job(job_id)
+    assert job is not None
+    job.update(status=JobStatus.FAILED, error="")
+
+    response = _client().get(f"/api/status/{job_id}")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "failed"
+    assert payload["error"] != ""
+    assert payload["error"] is not None
+
+
 def test_results_include_scene_verification_without_product_verification() -> None:
     job_id = orchestrator.create_job(["source.png"])
     job = orchestrator.get_job(job_id)
@@ -257,12 +567,43 @@ def test_extract_error_prefers_fastapi_detail() -> None:
     assert extract_error(exc) == "CUDA is required for strict diffusion generation."
 
 
-def test_analysis_page_exposes_both_generation_modes() -> None:
+def test_extract_error_falls_back_when_exception_message_is_empty() -> None:
+    assert extract_error(Exception()) == "Generation failed without an error message."
+
+
+def test_extract_error_falls_back_to_http_status_message_when_body_is_empty() -> None:
+    response = httpx.Response(
+        503,
+        content=b"",
+        request=httpx.Request("POST", "http://test/v1/product/controls"),
+    )
+    exc = httpx.HTTPStatusError(
+        "service unavailable",
+        request=response.request,
+        response=response,
+    )
+
+    assert "503 Service Unavailable" in extract_error(exc)
+
+
+def test_analysis_page_exposes_generation_modes_including_physical_consistency() -> None:
     from pathlib import Path
+    import re
 
     html = Path("backend/templates/analysis.html").read_text(encoding="utf-8")
     js = Path("backend/static/js/app.js").read_text(encoding="utf-8")
 
     assert 'value="strict_diffusion"' in html
     assert 'value="composite"' in html
+    assert 'value="physical_consistency"' in html
+    generation_mode_select = re.search(
+        r'<select id="generationMode">(.*?)</select>',
+        html,
+        re.DOTALL,
+    )
+    assert generation_mode_select is not None
+    first_mode = re.search(r'<option value="([^"]+)"', generation_mode_select.group(1))
+    assert first_mode is not None
+    assert first_mode.group(1) == "composite"
     assert 'document.getElementById("generationMode")?.value' in js
+    assert 'mode === "physical_consistency" ? "physical_consistency" : "pixel_lock"' in js

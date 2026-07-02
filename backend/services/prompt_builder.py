@@ -50,7 +50,7 @@ def _get_default_template(template_type: str) -> dict[str, Any]:
             "layer2_description": "A {{product_type}} with:\n- Colors: {{colors}}\n- Materials: {{materials}}\n- Textures: {{textures}}\n- Key features: {{features}}\n- Logos: {{logos}}",
             "layer3_scene": "Background: pure white (#FFFFFF), seamless, infinite white sweep\nLighting: soft diffused studio lighting from 3-point setup\n- Key light: 45° left, softbox, 5600K\n- Fill light: right, -1.5 stops, 5600K\n- Rim light: top-back, +0.5 stops, 5600K\nShadow: soft natural contact shadow on floor only\nComposition: product centered, slightly elevated, shot at product eye-level",
             "layer4_technical": "Output resolution: {{resolution}}\nAspect ratio: {{ratio}}\nProduct occupies {{product_pct}}% of frame\nStyle: photorealistic e-commerce product photography\nQuality: commercial grade, sharp focus on product\nFormat: RGB, sRGB color space",
-            "negative_prompt": "deformed product, distorted product, warped shape, stretched product, squashed product, color changed, different color, color shifted, color bleeding, texture changed, texture blurred, pattern altered, logo changed, logo missing, different product, wrong product, ugly, low quality, blurry product, watermark, text overlay, multiple different products, product merging with background, colored background, gray background, gradient background, reflective floor, harsh shadows, busy background",
+            "negative_prompt": "ugly, low quality, watermark, text overlay, blurry background, harsh lighting, overexposed, underexposed, busy background, cluttered scene, floating objects, unrealistic proportions, extra limbs, bad anatomy",
         }
     return _load_template("scene")
 
@@ -59,6 +59,15 @@ class PromptBuilder:
     """Build generation prompts from product understanding and scene selection."""
 
     PRODUCT_TYPE_LOCK_RULES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+        (
+            "storage / organizer",
+            ("rack", "shelf", "organizer", "storage", "cabinet", "holder", "stand", "架", "柜", "收纳", "置物", "鞋架", "鞋柜"),
+            (
+                "Preserve the exact organizer frame silhouette, support angle, slot/shelf spacing, locking mechanism, side supports, backstop geometry, plastic thickness, and load-bearing structure.",
+                "Do not treat the product as the item it stores; shoes, bottles, tools, or props may change as scene context while the organizer/rack structure remains locked.",
+                "When the user requests capacity, cabinet, shelf, or before/after storage scenes, repeated same-product instances may appear only as identical copies of the locked organizer design.",
+            ),
+        ),
         (
             "cosmetic / container",
             ("cosmetic", "cream", "jar", "tube", "spray", "perfume", "makeup", "护肤", "化妆", "香水"),
@@ -241,6 +250,12 @@ class PromptBuilder:
         self,
         profile: ProductProfile,
         corrections: dict[str, Any] | None = None,
+        anchor_source_index: int = 0,
+        anchor_image_path: str | None = None,
+        anchor_mask_path: str | None = None,
+        anchor_lock_mode: str = "reposeable",
+        strict_pixel_lock: bool = False,
+        product_identity_contract: dict[str, object] | None = None,
     ) -> str:
         """Generate a product-locking prompt from product understanding.
 
@@ -253,6 +268,11 @@ class PromptBuilder:
             f"{c.color_name} ({c.hex}, {c.region})"
             for c in profile.visual_features.dominant_colors
         )
+        # Build precise hex color inventory for the model
+        hex_inventory = self._join_prompt_items(
+            f"exact hex {c.hex}: {c.color_name} on {c.region}"
+            for c in profile.visual_features.dominant_colors
+        ) if profile.visual_features.dominant_colors else "none recorded"
         materials = self._join_prompt_items(
             f"{m.type} ({m.region})" for m in profile.visual_features.materials
         )
@@ -269,15 +289,35 @@ class PromptBuilder:
         )
         silhouette = profile.visual_features.shape_descriptors.silhouette
         proportions = profile.visual_features.shape_descriptors.key_proportions
+        # Quantitative size / proportion values
+        size_hint = self._build_size_ratio_hint(profile) if hasattr(self, '_build_size_ratio_hint') else proportions
         type_lock = self._product_type_lock_prompt(profile)
         adaptive_lock = self._adaptive_product_lock_prompt(profile)
+        anchor_lock_mode = (
+            anchor_lock_mode if anchor_lock_mode in ("reposeable", "rigid") else "reposeable"
+        )
+        anchor_policy = (
+            "Rigid anchor lock: keep the product in the exact locked mask placement; do not translate, rotate, resize, tilt, or change viewpoint."
+            if anchor_lock_mode == "rigid"
+            else "Reposeable identity lock: preserve the exact product identity; translate, scale, rotate, or mildly tilt only when the personalized prompt explicitly requests placement or angle changes."
+        )
 
         return "\n".join(
             [
-                "# META PROMPT: PRODUCT LOCK",
-                "PRODUCT IDENTITY LOCK - NON NEGOTIABLE.",
-                "The generated output must depict the exact same physical product instance as the reference, not a similar item.",
-                "Use this product contract before applying any default, personalized, scene, platform, or style prompt.",
+                "# META PROMPT: PRODUCT IDENTITY ANCHOR",
+                "PRESERVATION RULE — the product region in the generated output must be",
+                "a pixel-accurate, color-accurate, and structure-accurate copy of the",
+                "reference product. The reference image is the single source of truth.",
+                "",
+                "# HOW TO FOLLOW THIS RULE",
+                "1. Match every pixel inside the product mask to the reference product.",
+                "2. Match the exact hex color of every region as listed in the inventory.",
+                "3. Match the exact silhouette, edge contour, and part layout.",
+                "4. Match the exact material finish, texture scale, and logo placement.",
+                "5. Generate the scene, background, lighting, and props independently of the product.",
+                "",
+                "# PRODUCT COLOR INVENTORY (exact hex values)",
+                hex_inventory,
                 "",
                 "Identity fingerprint:",
                 f"- Category/subtype: {self._prompt_value(profile.product_type)} / {self._prompt_value(profile.sub_category)}",
@@ -288,7 +328,17 @@ class PromptBuilder:
                 f"- Texture/pattern: {self._prompt_value(textures)}",
                 f"- Logo/marking positions: {self._prompt_value(logos, fallback='none visible')}",
                 f"- Distinctive parts: {self._prompt_value(features)}",
+                f"- Size & proportions: {size_hint}",
                 f"- Analysis confidence: {profile.confidence:.3f}",
+                "",
+                "Authoritative anchor:",
+                f"- Anchor source image index: {int(anchor_source_index) + 1}",
+                f"- Anchor lock mode: {anchor_lock_mode}",
+                f"- Anchor policy: {anchor_policy}",
+                "- Use only this anchor image as the product identity reference.",
+                "- Other uploaded images are supporting references; do not merge products across images.",
+                "",
+                self._identity_contract_prompt(product_identity_contract),
                 "",
                 self._object_understanding_prompt(profile),
                 "",
@@ -296,17 +346,16 @@ class PromptBuilder:
                 "",
                 adaptive_lock,
                 "",
-                "Hard constraints:",
-                "1. Preserve the same physical product, not just the same category.",
-                "2. Do not repaint, redesign, replace, simplify, duplicate, crop, cover, relight, or warp the product.",
-                "3. Preserve exact silhouette, edge contour, proportions, part layout, color-region boundaries, material response, texture, pattern, logo placement, and visible markings.",
-                "4. Scene, lighting, camera, props, and atmosphere may change only outside the product identity.",
-                "5. The final image may contain exactly one product instance: the locked reference product. Do not create extra products, alternate views, packaging, loose parts, accessories, reflections, stickers, labels, or product-like props unless they exist in the reference product.",
-                "6. If any scene/style request conflicts with product identity preservation, product identity preservation wins.",
+                "Verification standard (the generated product will be compared to the reference):",
+                f"- Structural similarity (SSIM) must exceed 0.95 — product shape must match exactly.",
+                f"- Color difference (Delta E) must stay below 2.0 — product colors must match exactly.",
+                f"- Semantic identity (DINOv2) must stay above 0.92 — the product instance must be recognized as identical.",
+                f"- Pixel alteration must stay below 1% — product pixels must match exactly.",
                 "",
-                "Verification target:",
-                "- Product-mask pixels must remain visually identical to the reference product.",
-                "- Avoid color shift, boundary deformation, texture blur, logo loss, shape warping, category-level replacement, duplicate products, and invented product-adjacent artifacts.",
+                "Single-product rule:",
+                f"- {self._product_instance_protocol_line(PromptIntentParser.parse(''))}",
+                "",
+                self._verification_target_text(anchor_lock_mode, strict_pixel_lock),
             ]
         )
 
@@ -317,7 +366,13 @@ class PromptBuilder:
         corrections: dict[str, Any] | None = None,
         repair_revision: int = 1,
     ) -> str:
-        """Turn failed verification metrics into a targeted prompt patch."""
+        """Turn failed verification metrics into precise, attribute-driven repair instructions.
+
+        Instead of generic "fix color / fix geometry" messages, this builds exact
+        attribute descriptions from the VLM analysis so the model has concrete targets.
+        Delta E failure → list exact hex colors. SSIM failure → describe silhouette
+        with precision. DINO failure → list materials/textures/logos.
+        """
         if verification is None:
             return ""
 
@@ -327,97 +382,65 @@ class PromptBuilder:
         metric_map = {metric.name: metric for metric in verification.metrics}
         feedback: list[str] = []
 
-        delta_e = metric_map.get("delta_e")
-        if delta_e and not delta_e.passed:
+        # Collect all exactly-failed dimensions
+        failed_dims: list[str] = []
+        for name, label in [("delta_e", "color"), ("ssim", "structure"), ("dino_similarity", "identity")]:
+            m = metric_map.get(name)
+            if m is not None and not m.passed:
+                failed_dims.append(label)
+
+        # Build precise attribute descriptions
+        if "color" in failed_dims:
+            hex_parts = self._join_prompt_items(
+                f"{c.hex} on {c.region}"
+                for c in profile.visual_features.dominant_colors
+            ) if profile else ""
             feedback.append(
-                "Color lock: preserve the reference hue, saturation, value, and color boundaries for every product region; do not recolor the product under scene lighting."
+                f"COLOR RESTORE: Product colors are {hex_parts or 'as shown in reference'}. "
+                "Every region must match its exact hex color. Do not shift hue, "
+                "saturation, or brightness. Scene lighting must not bleed into product colors."
             )
 
-        ssim = metric_map.get("ssim")
-        if ssim and not ssim.passed:
+        if "structure" in failed_dims:
             feedback.append(
-                "Geometry lock: preserve the exact silhouette, edge contour, part layout, scale relationships, and proportions from the reference product."
+                f"SILHOUETTE LOCK: Product silhouette is {self._prompt_value(profile.visual_features.shape_descriptors.silhouette, fallback='as shown in reference') if profile else 'as shown in reference'}. "
+                f"Proportions: {self._prompt_value(profile.visual_features.shape_descriptors.key_proportions, fallback='as shown in reference') if profile else 'as shown in reference'}. "
+                f"Parts: {self._join_prompt_items(profile.visual_features.shape_descriptors.distinctive_elements) if profile else 'as shown in reference'}. "
+                "Preserve exact edge contour and part layout."
             )
 
-        pixel_altered = metric_map.get("pixel_altered_ratio")
-        if pixel_altered and not pixel_altered.passed:
+        if "identity" in failed_dims:
+            mat_text = self._join_prompt_items(
+                f"{m.type} ({m.region})" for m in profile.visual_features.materials
+            ) if profile else "as shown in reference"
+            tex_text = self._join_prompt_items(
+                f"{t.type} ({t.region})" for t in profile.visual_features.textures_and_patterns
+            ) if profile else "as shown in reference"
+            logo_text = self._join_prompt_items(
+                f"{l.content} ({l.position})" for l in profile.visual_features.logos_and_markings
+            ) if profile else "as shown in reference"
             feedback.append(
-                "Pixel lock: do not repaint, regenerate, blur, or invent details inside the product mask; keep the product region reference-identical."
-            )
-
-        dino = metric_map.get("dino_similarity")
-        if dino and not dino.passed:
-            feedback.append(
-                "Identity lock: keep the same physical product instance, not a category-level substitute or a visually similar redesign."
-            )
-
-        confidence = metric_map.get("product_confidence")
-        if confidence and not confidence.passed:
-            feedback.append(
-                f"Confidence repair target: raise product confidence from {verification.confidence_score:.3f} to at least {verification.confidence_threshold:.3f} by preserving product identity before changing the scene."
+                f"IDENTITY RESTORE: Materials: {mat_text}. "
+                f"Textures: {tex_text}. "
+                f"Logos/Markings: {logo_text}. "
+                "Keep the exact same physical product instance; do not substitute, "
+                "redesign, or invent product features."
             )
 
         if not feedback:
             return ""
 
+        conv_val = 0
+        if verification.confidence_score < 1.0:
+            conv_val = int(round((verification.confidence_score + 0.05) * 100))
+
         lines = [
-            "# VERIFICATION FEEDBACK PROMPT PATCH",
-            "The previous generated product failed identity verification. Apply these corrections with higher priority than scene or style requests:",
+            "# TARGETED PRODUCT FIX",
+            f"Repair revision {repair_revision}: the previous output scored {verification.confidence_score:.3f}",
+            f"(threshold {verification.confidence_threshold:.3f}). The product needs to reach {conv_val}% convergence.",
+            "Fix the following exact dimensions before generating the scene:",
         ]
-        if profile is not None:
-            lines.extend(
-                [
-                    "- Re-apply the product meta prompt before sampling any scene details.",
-                    f"- Locked product category/subtype: {self._prompt_value(profile.product_type)} / {self._prompt_value(profile.sub_category)}",
-                    "- Product-type invariants to recover:",
-                ]
-            )
-            lines.extend(f"  - {item}" for item in self._product_type_lock_lines(profile))
-            lines.extend(
-                [
-                    f"- Adaptive lock revision: repair_{repair_revision}",
-                    "- Adaptive product fingerprint to reinforce:",
-                ]
-            )
-            lines.extend(
-                f"  - {item}"
-                for item in self._adaptive_product_lock_lines(
-                    profile,
-                    verification=verification,
-                )
-            )
         lines.extend(f"- {item}" for item in feedback)
-        return "\n".join(lines)
-
-    def build_scene_fulfillment_feedback_prompt(
-        self,
-        verification: SceneVerificationResult | None,
-        *,
-        style_prompt: str,
-        prompt_intent: PromptIntent | None = None,
-    ) -> str:
-        """Turn failed scene verification into a targeted prompt patch."""
-        if verification is None or verification.passed:
-            return ""
-
-        missing = ", ".join(verification.missing) or "required scene subjects and actions"
-        intent = prompt_intent or PromptIntentParser.parse(style_prompt)
-        lines = [
-            "# SCENE FULFILLMENT FEEDBACK PROMPT PATCH",
-            "The previous generated image failed scene prompt verification. Regenerate the complete requested scene, not a product-only tabletop shot.",
-            f"- User scene prompt that must be visibly satisfied: {self._prompt_value(style_prompt)}",
-            f"- Missing required visual elements/actions: {missing}",
-            f"- Verification reason: {self._prompt_value(verification.reason)}",
-            "- Parsed intent to preserve during repair:",
-        ]
-        lines.extend(f"  - {line}" for line in self._prompt_intent_lines(intent))
-        lines.extend(
-            [
-            "- Make the missing people, relationship, action, and contact with the product clearly visible outside the immutable product mask.",
-            "- Keep the locked product as the only product instance; place people, hands, body posture, environment, and interaction naturally around it.",
-            "- Do not solve the prompt by removing the people/action or by showing only the product on a table.",
-            ]
-        )
         return "\n".join(lines)
 
     @staticmethod
@@ -450,9 +473,11 @@ class PromptBuilder:
                 "- The final image must visibly satisfy all required subjects, actions, setting, and composition from the user prompt.",
                 "- If people, babies, hands, pets, or actions are requested, show them clearly in the scene outside the immutable product mask.",
                 "- If product interaction is requested, the person, hand, body posture, or scene action must naturally interact with the locked product placement.",
+                "- If the requested action requires using one component from a product set, the scene may show that single existing component being held or used as an interaction prop while the locked reference product remains pixel-preserved.",
                 "- Forbidden items from the user prompt must not appear.",
             ]
         )
+        lines.extend(self._specific_action_constraint_lines(prompt_intent))
         return "\n".join(lines)
 
     def _prompt_intent_lines(self, prompt_intent: PromptIntent) -> list[str]:
@@ -463,9 +488,178 @@ class PromptBuilder:
             f"Composition: {self._prompt_value(prompt_intent.composition, fallback='not specified')}",
             f"Style: {self._prompt_value(prompt_intent.style, fallback='not specified')}",
             f"Forbidden: {self._prompt_list(prompt_intent.forbidden, fallback='none')}",
+            f"Scene requirements: {self._prompt_list(prompt_intent.scene_requirements, fallback='not specified')}",
+            f"Product multiplicity allowed: {str(prompt_intent.allows_product_multiplicity).lower()}",
             f"Product interaction required: {str(prompt_intent.product_interaction).lower()}",
             f"People required: {str(prompt_intent.needs_people).lower()}",
         ]
+
+    @staticmethod
+    def _specific_action_constraint_lines(prompt_intent: PromptIntent) -> list[str]:
+        if "Trimming nails" not in prompt_intent.actions:
+            return []
+        return [
+            "Nail-trimming action requirement: show a close, readable action where the mother is holding a nail clipper between her fingers and positioning the clipper jaws at the baby's fingernail or toenail.",
+            "The baby's small hand or foot and nail must be visible at the point of contact; the scene must not merely show nail tools displayed on a table.",
+            "The held nail clipper should visually match an existing clipper component from the uploaded manicure set; do not introduce a second full manicure kit.",
+        ]
+
+    @staticmethod
+    def _product_instance_protocol_line(prompt_intent: PromptIntent) -> str:
+        if prompt_intent.allows_product_multiplicity:
+            return (
+                "4. The output may contain multiple same-product instances only because "
+                "the user explicitly requested a capacity, shelf, row, pair, or full-cabinet "
+                "storage scene. Each visible product instance must look like the locked "
+                "reference product; do not create alternate designs or unrelated product-like props."
+            )
+        return (
+            "4. The output may contain exactly one product instance: the locked source product. "
+            "The background must not contain duplicate products, alternate views, packaging, "
+            "accessories, loose parts, product reflections, product-like props, or hallucinated product details."
+        )
+
+    @staticmethod
+    def _contract_allows_repeated_instances(
+        product_identity_contract: dict[str, object] | None,
+    ) -> bool:
+        if not isinstance(product_identity_contract, dict):
+            return False
+        return bool(product_identity_contract.get("allows_repeated_instances"))
+
+    def _contract_product_instance_protocol_line(
+        self,
+        prompt_intent: PromptIntent,
+        product_identity_contract: dict[str, object] | None,
+    ) -> str:
+        if (
+            prompt_intent.allows_product_multiplicity
+            and self._contract_allows_repeated_instances(product_identity_contract)
+        ):
+            return self._product_instance_protocol_line(prompt_intent)
+        if prompt_intent.allows_product_multiplicity:
+            return (
+                "4. The user prompt contains capacity, shelf, row, or multi-item language, "
+                "but the adaptive product identity contract does not authorize repeated "
+                "copies of the uploaded product. Treat repeated items as scene props only "
+                "when they are not the locked product, and keep exactly one locked product instance."
+            )
+        return self._product_instance_protocol_line(prompt_intent)
+
+    @staticmethod
+    def _anchor_lock_policy_line(anchor_lock_mode: str) -> str:
+        if anchor_lock_mode == "rigid":
+            return (
+                "- Rigid anchor lock: keep the product in the exact locked placement. "
+                "Do not translate, rotate, resize, tilt, or change viewpoint even if the "
+                "personalized prompt implies movement; satisfy the scene by changing only "
+                "the background, props, lighting, and people around the fixed product."
+            )
+        return (
+            "- The product may be translated, scaled, rotated, or mildly tilted only when "
+            "the personalized prompt requests placement or angle changes. The local verifier "
+            "re-aligns the candidate to the anchor before scoring identity, so pose drift is "
+            "acceptable only within the geometric policy (scale 0.7-1.3, rotation within 30 degrees, no mirror)."
+        )
+
+    @staticmethod
+    def _verification_target_text(
+        anchor_lock_mode: str,
+        strict_pixel_lock: bool = False,
+    ) -> str:
+        if strict_pixel_lock or anchor_lock_mode == "rigid":
+            return "\n".join([
+                "Verification target (strict pixel lock):",
+                "- Product-mask pixels MUST be pixel-level identical to the reference product.",
+                "- SSIM > 0.98, delta-E < 1.5, DINOv2 > 0.95.",
+                "- Pixel-altered-ratio must stay below 0.5%.",
+            ])
+        return "\n".join([
+            "Verification target (identity lock):",
+            "- The generated product must visually match the reference product.",
+            "- SSIM > 0.95 (structural similarity).",
+            "- Delta-E < 2.0 (color similarity).",
+            "- DINOv2 > 0.92 (semantic identity similarity).",
+            "- Pixel-altered-ratio must stay below 1.0%.",
+            "- Geometric realignment is allowed (scale 0.7-1.3, rotation +/-30deg).",
+        ])
+
+    @staticmethod
+    def _identity_contract_prompt(
+        product_identity_contract: dict[str, object] | None,
+    ) -> str:
+        if not isinstance(product_identity_contract, dict) or not product_identity_contract:
+            return "# ADAPTIVE PRODUCT IDENTITY CONTRACT\n- Contract unavailable; preserve all observed product pixels, mask contour, materials, colors, texture, logos, parts, and component count."
+
+        def list_value(key: str, fallback: str = "none") -> str:
+            value = product_identity_contract.get(key)
+            if isinstance(value, list):
+                items = [str(item).strip() for item in value if str(item).strip()]
+                return ", ".join(items) if items else fallback
+            return fallback
+
+        instances = product_identity_contract.get("instances")
+        instance_lines: list[str] = []
+        if isinstance(instances, list):
+            for item in instances[:12]:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or item.get("id") or "instance").strip()
+                role = str(item.get("role") or "unknown").strip()
+                category = str(item.get("category") or "").strip()
+                preserve = item.get("must_preserve")
+                preserve_text = (
+                    ", ".join(str(v) for v in preserve)
+                    if isinstance(preserve, list)
+                    else "identity"
+                )
+                instance_lines.append(
+                    f"- {name} [{role}; {category}] preserve: {preserve_text}"
+                )
+        if not instance_lines:
+            instance_lines.append("- primary product [lock_primary_product] preserve: identity")
+
+        repeated = str(
+            bool(product_identity_contract.get("allows_repeated_instances"))
+        ).lower()
+        manual = str(
+            bool(product_identity_contract.get("requires_manual_confirmation"))
+        ).lower()
+        reasons = list_value("manual_confirmation_reasons", fallback="none")
+
+        return "\n".join(
+            [
+                "# ADAPTIVE PRODUCT IDENTITY CONTRACT",
+                f"- Product kinds: {list_value('product_kinds')}",
+                f"- Inventory policy: {product_identity_contract.get('inventory_policy', 'single_primary_product')}",
+                f"- Repeated locked product instances allowed: {repeated}",
+                f"- Contract confidence: {float(product_identity_contract.get('confidence', 0.0) or 0.0):.3f}",
+                f"- Requires manual confirmation: {manual}; reasons: {reasons}",
+                f"- Must preserve: {list_value('must_preserve')}",
+                f"- Part names: {list_value('part_names')}",
+                f"- Materials: {list_value('material_names')}",
+                f"- Textures: {list_value('texture_names')}",
+                f"- Text/logo regions: {list_value('logo_text_regions')}",
+                f"- Verification gates: {list_value('verification_gates')}",
+                "- Instances:",
+                *instance_lines,
+            ]
+        )
+
+    @staticmethod
+    def _product_lock_reassertion_line(prompt_intent: PromptIntent) -> str:
+        if prompt_intent.allows_product_multiplicity:
+            return (
+                "The product identity lock remains higher priority than this scene/style context. "
+                "Preserve the reference product inside the product mask exactly. Because the user "
+                "requested a storage-capacity scene, additional visible product instances may appear "
+                "only as identical copies of the locked product design, arranged in shelves/rows/cabinet levels."
+            )
+        return (
+            "The product identity lock remains higher priority than this scene/style context. "
+            "Preserve the reference product inside the product mask exactly, and keep all background "
+            "pixels free of extra product instances or invented product parts."
+        )
 
     @staticmethod
     def _prompt_list(items: list[str], fallback: str = "not specified") -> str:
@@ -473,24 +667,37 @@ class PromptBuilder:
 
     def _product_type_lock_prompt(self, profile: ProductProfile) -> str:
         lines = [
-            "# META PROMPT: PRODUCT-TYPE LOCK",
-            f"Detected lock family: {self._product_lock_family(profile)}",
+            "# PRODUCT-TYPE LOCK",
+            f"Lock family: {self._product_lock_family(profile)}",
         ]
         lines.extend(f"- {item}" for item in self._product_type_lock_lines(profile))
         return "\n".join(lines)
 
     def _adaptive_product_lock_prompt(self, profile: ProductProfile) -> str:
         lines = [
-            "# META PROMPT: ADAPTIVE PRODUCT LOCK CONTRACT",
-            "This runtime contract is generated from the product analysis itself, so unusual products are locked by their observed features rather than by a fixed template.",
+            "# ADAPTIVE PRODUCT LOCK CONTRACT",
+            "This contract is generated from the observed product features.",
+            "Every trait below must appear in the generated product exactly as described.",
         ]
         lines.extend(f"- {item}" for item in self._adaptive_product_lock_lines(profile))
         lines.extend(
             [
-                "Adaptive behavior:",
-                "- If a product has unusual geometry, rare materials, irregular textures, tiny markings, asymmetry, transparent parts, straps, seams, joints, ports, or detachable-looking pieces, preserve those observed details exactly.",
-                "- New scenes may add context around the product only after this contract is satisfied.",
-                "- On verification failure, regenerate by strengthening the failed contract dimensions instead of changing the product to fit the scene.",
+                "Preservation rules:",
+                "- Unusual geometry, rare materials, irregular textures, tiny markings, asymmetry,",
+                "  transparent parts, straps, seams, joints, ports, or detachable pieces must be",
+                "  preserved exactly as they appear in the reference.",
+                "- Scene, background, and context are generated around the product.",
+                "- The product itself is never altered to fit the scene.",
+                "",
+                "# POSITIVE PRESERVATION RULES",
+                "These replace the old negative prompt for product identity:",
+                "- MUST preserve exact product shape without warping, stretching, squashing, or distortion.",
+                "- MUST preserve exact product colours without shift, bleeding, or desaturation.",
+                "- MUST preserve exact product textures without blurring, smoothing, or alteration.",
+                "- MUST preserve exact product patterns without scale change or repetition change.",
+                "- MUST preserve all logos and markings without moving, rewriting, or omitting them.",
+                "- MUST preserve product component count without adding, removing, or duplicating parts.",
+                "- MUST keep the product distinct from background without merging edges into the scene.",
             ]
         )
         return "\n".join(lines)
@@ -763,29 +970,44 @@ class PromptBuilder:
             layer3 = (
                 f"{layer3}\n"
                 f"{self.build_user_prompt_intent_prompt(prompt_intent)}\n"
-                "User prompt intent may change only scene pixels, background, atmosphere, "
-                "lighting, camera treatment, action, people, and composition outside the "
-                "product mask. It must not change product shape, color, material, logo, "
-                "texture, pattern, or proportions."
+                "Scene changes are limited to background, atmosphere, lighting, camera, "
+                "props, people, composition, and action — product identity is locked."
             )
         if strategy in (
             "scene_composite",
             "lifestyle_composite",
             "strict_diffusion_pixel_lock",
         ):
+            interaction_clause = ""
+            if prompt_intent.product_interaction:
+                interaction_clause = (
+                    " If the product is a set with detachable tools or parts and the user "
+                    "asks for an active use scene, one matching existing component may appear "
+                    "in a person's hand as the used tool; this is not an extra product set."
+                )
+            multiplicity_clause = ""
+            if prompt_intent.allows_product_multiplicity:
+                multiplicity_clause = (
+                    " The user prompt explicitly requests a capacity/storage arrangement, "
+                    "so multiple same-product instances may appear as identical copies of "
+                    "the locked product to fill shelves, rows, or cabinet levels; do not "
+                    "collapse the scene into a single studio product shot."
+                )
             layer3 = (
                 f"{layer3}\n"
                 "Generate the complete requested scene around the locked reference product "
                 "placement. If the user prompt asks for people, babies, hands, feeding, "
                 "holding, using, or any other action, those subjects and actions must be "
-                "clearly visible and must occur around the product. Reserve the product-mask "
-                "pixels for the reference product that will be composited later; do not "
+                "clearly visible and must occur around the product. Preserve the product "
+                "identity pixels in the generated candidate; do not "
                 "invent, repaint, duplicate, or alter the product. Do not place product-like "
                 "objects, alternate product views, packaging, accessories, loose parts, "
                 "reflections, labels, or extra silhouettes anywhere in the scene. Satisfy "
                 "every parsed user prompt subject, action, setting, composition, and forbidden "
                 "constraint unless it directly conflicts with the immutable reference product; "
                 "do not drop people or actions to protect product identity."
+                f"{interaction_clause}"
+                f"{multiplicity_clause}"
             )
         if strategy == "strict_diffusion_pixel_lock":
             layer3 = (
@@ -810,6 +1032,40 @@ class PromptBuilder:
             layer4 = layer4.replace("{{ratio}}", "1:1")
             layer4 = layer4.replace("{{product_pct}}", "80")
 
+        if strategy == "strict_diffusion_pixel_lock":
+            identity_anchor_lines = [
+                "## Product Region — ABSOLUTELY IMMUTABLE:",
+                "- Shape/silhouette -> EXACT match to reference [Enforced by: Canny Edge ControlNet, weight=1.0]",
+                "- Colors (all regions) -> EXACT match to reference [Enforced by: IP-Adapter, weight=1.0, ColorPreserve=ON]",
+                "- Textures and patterns -> EXACT match to reference [Enforced by: IP-Adapter Texture Module + Tile ControlNet]",
+                "- Logos and markings -> EXACT match to reference [Enforced by: Reference-Only ControlNet]",
+                "- Material appearance -> EXACT match to reference [Enforced by: Material Reference Map]",
+                "- Proportions -> EXACT match to reference [Enforced by: Depth ControlNet + Pose ControlNet]",
+                "",
+                "Masked generation protocol:",
+                "1. Background/scene pixels may be generated.",
+                "2. Product-mask pixels must remain locked from the uploaded source product layer in the returned image; no local paste-back will repair them.",
+                "3. Boundary blending may occur only outside the immutable product mask.",
+                self._product_instance_protocol_line(prompt_intent),
+                "5. If verification fails SSIM/deltaE/LPIPS/DINOv2 thresholds, the generation is invalid.",
+                "VIOLATION OF ANY OF THESE = GENERATION FAILED.",
+            ]
+        else:
+            identity_anchor_lines = [
+                "## Product Region — ABSOLUTELY IMMUTABLE:",
+                "- The meta prompt, uploaded reference image, product mask, product cutout layer, control maps, material maps, part relations, and identity embedding are sent as grounding assets when the image API accepts them.",
+                "- The returned edit image itself must preserve the uploaded source product pixels and product identity; local verification will reject product drift instead of repairing it.",
+                "- The model should generate the requested scene around the locked product placement and leave the product identity unchanged.",
+                "",
+                "Composite generation protocol:",
+                "1. Background/scene pixels may be generated.",
+                "2. Product-mask pixels in the returned image must match the uploaded source product layer.",
+                "3. Boundary blending may occur only outside the immutable product mask.",
+                self._product_instance_protocol_line(prompt_intent),
+                "5. If verification fails SSIM/deltaE/LPIPS/DINOv2 thresholds, the generation is invalid.",
+                "VIOLATION OF ANY OF THESE = GENERATION FAILED.",
+            ]
+
         # Assemble final prompt
         layers = [
             "# SYSTEM",
@@ -820,21 +1076,7 @@ class PromptBuilder:
             "# LAYER 1: IDENTITY ANCHOR",
             template["layer1_identity"],
             "",
-            "## Product Region — ABSOLUTELY IMMUTABLE:",
-            "- Shape/silhouette → EXACT match to reference [Enforced by: Canny Edge ControlNet, weight=1.0]",
-            "- Colors (all regions) → EXACT match to reference [Enforced by: IP-Adapter, weight=1.0, ColorPreserve=ON]",
-            "- Textures and patterns → EXACT match to reference [Enforced by: IP-Adapter Texture Module + Tile ControlNet]",
-            "- Logos and markings → EXACT match to reference [Enforced by: Reference-Only ControlNet]",
-            "- Material appearance → EXACT match to reference [Enforced by: Material Reference Map]",
-            "- Proportions → EXACT match to reference [Enforced by: Depth ControlNet + Pose ControlNet]",
-            "",
-            "Masked generation protocol:",
-            "1. Background/scene pixels may be generated.",
-            "2. Product-mask pixels in the final output are copied from the uploaded source product layer.",
-            "3. Boundary blending may occur only outside the immutable product mask.",
-            "4. The output may contain exactly one product instance: the locked source product. The background must not contain duplicate products, alternate views, packaging, accessories, loose parts, product reflections, product-like props, or hallucinated product details.",
-            "4. If verification fails SSIM/ΔE/LPIPS/DINOv2 thresholds, the generation is invalid.",
-            "VIOLATION OF ANY OF THESE = GENERATION FAILED.",
+            *identity_anchor_lines,
             "",
             "# LAYER 2: PRODUCT DESCRIPTION",
             layer2,
@@ -843,7 +1085,7 @@ class PromptBuilder:
             layer3,
             "",
             "# PRODUCT LOCK REASSERTION",
-            "The product identity lock remains higher priority than this scene/style context. Preserve the reference product inside the product mask exactly, and keep all background pixels free of extra product instances or invented product parts.",
+            self._product_lock_reassertion_line(prompt_intent),
             "",
             "# LAYER 4: TECHNICAL CONSTRAINTS",
             layer4,
@@ -853,3 +1095,86 @@ class PromptBuilder:
         ]
 
         return "\n".join(layers)
+
+    def assemble_product_consistency_prompt(
+        self,
+        profile: ProductProfile,
+        platform: PlatformSpec | None = None,
+        corrections: dict[str, Any] | None = None,
+        style_prompt: str = "",
+        prompt_intent: PromptIntent | None = None,
+        strict_diffusion: bool = False,
+        reference_image_count: int = 1,
+        anchor_source_index: int = 0,
+        anchor_lock_mode: str = "reposeable",
+        product_identity_contract: dict[str, object] | None = None,
+    ) -> str:
+        """Build the production generation prompt without scene templates."""
+        profile = self.apply_corrections(profile, corrections)
+        style_prompt = self.sanitize_style_prompt(style_prompt, max_len=1200)
+        prompt_intent = prompt_intent or PromptIntentParser.parse(style_prompt)
+        anchor_lock_mode = (
+            anchor_lock_mode if anchor_lock_mode in ("reposeable", "rigid") else "reposeable"
+        )
+        product_lock_prompt = self.build_product_lock_prompt(
+            profile,
+            anchor_source_index=anchor_source_index,
+            anchor_lock_mode=anchor_lock_mode,
+            product_identity_contract=product_identity_contract,
+        )
+
+        resolution = platform.resolution if platform else "1024x1024"
+        ratio = platform.aspect_ratio if platform else "1:1"
+        product_pct = platform.product_size_percent if platform else 80
+        user_prompt = self._prompt_value(
+            style_prompt,
+            fallback="Create a commercially usable product image around the locked reference product.",
+        )
+
+        product_instance_rule = self._contract_product_instance_protocol_line(
+            prompt_intent,
+            product_identity_contract,
+        )
+        return "\n".join(
+            [
+                "# SYSTEM",
+                "You generate one finished image from the user's personalized prompt while preserving only the uploaded product identity.",
+                "Do not apply stock scene templates, platform templates, category templates, or default studio layouts unless the user explicitly asked for them.",
+                "",
+                product_lock_prompt,
+                "",
+                "# CONSISTENCY ANCHOR",
+                f"- The scalar image input contains {max(1, reference_image_count)} uploaded product cutout reference(s) combined into one contact sheet.",
+                f"- Authoritative anchor source: uploaded image #{int(anchor_source_index) + 1}.",
+                f"- Anchor lock mode: {anchor_lock_mode}.",
+                "- Treat the cutout contact sheet and the product identity lock as the only authoritative product reference.",
+                "- Treat the adaptive product identity contract as the governing inventory, material, part, and verification policy for unusual products.",
+                "- Preserve product identity: silhouette, proportions, color regions, material finish, texture/pattern, logos/markings, visible components, and distinctive geometry.",
+                self._anchor_lock_policy_line(anchor_lock_mode),
+                "- Do not mirror, redesign, simplify, stretch, repaint, or change the product's front/back view.",
+                "- The returned edit image itself must preserve the uploaded product identity; local verification will reject product drift instead of repairing it.",
+                "- The final local pipeline verifies product consistency after geometric alignment; it does not accept product redesigns, repaints, or identity drift.",
+                "- Outside product identity, the user's personalized prompt has priority over all inferred analysis, defaults, and templates.",
+                product_instance_rule,
+                "",
+                "# PERSONALIZED PROMPT - MUST BE FULFILLED",
+                user_prompt,
+                "",
+                self.build_user_prompt_intent_prompt(prompt_intent),
+                "",
+                "# GENERATION RULES",
+                "- Generate the complete requested scene, people, actions, setting, props, camera, lighting, and composition from the personalized prompt.",
+                "- Do not collapse an action scene into a studio product shot when the prompt asks for people, hands, use, storage, home context, or motion.",
+                "- Props, people, background, furniture, shoes, tools, food, packaging, and atmosphere may be created or changed freely when requested, as long as they do not alter the locked product identity.",
+                "- If the prompt asks for a product in use, show the action clearly and make contact/interaction visually readable.",
+                "- If any non-product detail conflicts with product identity, keep product identity and still satisfy the rest of the personalized prompt as visibly as possible.",
+                "- Keep product-like pixels out of the generated background: no duplicate product, ghost product, alternate view, product-colored residue, packaging, accessory, or product reflection outside the product mask unless repeated identical products are explicitly requested.",
+                "- Do not add watermarks, text overlays, labels, UI, comparison grids, or explanatory captions.",
+                "",
+                "# OUTPUT CONSTRAINTS",
+                f"- Output resolution: {resolution}",
+                f"- Aspect ratio: {ratio}",
+                f"- Approximate primary product occupancy target: {product_pct}%",
+                f"- Strict diffusion latent lock: {str(strict_diffusion).lower()}",
+            ]
+        )

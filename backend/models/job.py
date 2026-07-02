@@ -36,12 +36,18 @@ class Job:
 
     # Layer 2 result
     mask_paths: dict[str, Any] = field(default_factory=dict)
+    all_mask_paths: list[dict[str, Any]] = field(default_factory=list)
+    product_cutout_paths: list[str] = field(default_factory=list)
+    reference_contact_sheet_path: str | None = None
     pid_embedding_path: str | None = None
 
     # Layer 3 result
     control_signal_paths: dict[str, str] = field(default_factory=dict)
     material_map_paths: dict[str, str] = field(default_factory=dict)
     part_relations: list[dict[str, Any]] = field(default_factory=list)
+    product_identity_contract: dict[str, Any] = field(default_factory=dict)
+    product_identity_contract_override: dict[str, Any] = field(default_factory=dict)
+    anchor_integrity_report: dict[str, Any] = field(default_factory=dict)
 
     # Layer 5-6 params
     selected_scene: str | None = None
@@ -52,8 +58,9 @@ class Job:
     product_lock_prompt: str | None = None
     product_lock_revisions: list[dict[str, Any]] = field(default_factory=list)
     generated_prompt: str | None = None
-    generation_mode: str = "strict_diffusion"
+    generation_mode: str = "composite"
     strictness: str = "pixel_lock"
+    anchor_lock_mode: str = "reposeable"
     verification_confidence_threshold: float = 0.98
     raw_verification_confidence_threshold: float = 0.15
 
@@ -64,7 +71,6 @@ class Job:
     fallback_reason: str | None = None
     model_backend: str = "mouxihub"
     latent_lock_enabled: bool = False
-    post_pixel_lock_enabled: bool = False
     generation_trace: dict[str, Any] = field(default_factory=dict)
 
     # Layer 7 result
@@ -72,6 +78,13 @@ class Job:
     raw_product_verification_report: Any | None = None  # VerificationResult
     scene_verification_report: Any | None = None  # SceneVerificationResult
     diff_heatmap_path: str | None = None
+    failed_candidates: list[dict[str, Any]] = field(default_factory=list)
+    generation_degraded: bool = False
+    degradation_fallback: str | None = None
+
+    # Cross-validation
+    cross_validation_enabled: bool = False
+    cross_validation_report: dict[str, Any] = field(default_factory=dict)
 
     def update(self, **kwargs: Any) -> None:
         """Immutable-style update: returns new instance with changes."""

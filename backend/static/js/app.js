@@ -28,18 +28,34 @@ const API = {
         return res.json();
     },
 
-    async generate(jobId, templateType, sceneId, platformId, stylePrompt = "", mode = "strict_diffusion", strictness = "pixel_lock", confidenceThreshold = 0.98) {
-        const params = new URLSearchParams({
+    async generate(jobId, templateType, sceneId, platformId, stylePrompt = "", mode = "composite", strictness = "pixel_lock", confidenceThreshold = 0.98, anchorLockMode = "reposeable") {
+        const payload = {
             template_type: templateType,
             scene_id: sceneId,
             platform_id: platformId,
             style_prompt: stylePrompt,
             mode,
             strictness,
-            confidence_threshold: String(confidenceThreshold)
+            confidence_threshold: confidenceThreshold,
+            anchor_lock_mode: anchorLockMode
+        };
+        const res = await fetch(`/api/generate/${jobId}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+            body: JSON.stringify(payload)
         });
-        const res = await fetch(`/api/generate/${jobId}?${params}`, { method: "POST" });
-        if (!res.ok) throw new Error((await res.json()).detail || "Generation failed");
+        if (!res.ok) {
+            const body = await res.json().catch(() => ({}));
+            const detail = body.detail;
+            if (detail && typeof detail === "object" && detail.error === "product_identity_contract_not_confirmed") {
+                const reasons = Array.isArray(detail.reasons) ? detail.reasons.join(", ") : detail.reasons || "";
+                throw new Error("Identity review required: " + reasons + " — please confirm in Identity Contract editor before generating.");
+            }
+            if (detail && typeof detail === "object" && detail.message) {
+                throw new Error(detail.message);
+            }
+            throw new Error(typeof detail === "string" ? detail : "Generation failed");
+        }
         return res.json();
     },
 
@@ -53,8 +69,20 @@ const API = {
         const res = await fetch(`/api/results/${jobId}`);
         if (!res.ok) throw new Error("Failed to fetch results");
         return res.json();
+    },
+
+    async updateIdentityContract(jobId, payload) {
+        const res = await fetch(`/api/jobs/${jobId}/identity-contract`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+            body: JSON.stringify(payload)
+        });
+        if (!res.ok) throw new Error((await res.json()).detail || "Failed to save identity contract");
+        return res.json();
     }
 };
+
+let currentAnalysisPayload = null;
 
 // ---- Upload Page ----
 
@@ -198,29 +226,40 @@ async function initAnalysisPage() {
 
         loadingState.style.display = "none";
         analysisContent.style.display = "block";
+        currentAnalysisPayload = data;
         renderAnalysis(data.analysis);
+        renderIdentityContract(data.analysis || {});
     } catch (err) {
         loadingState.innerHTML = `<p class="failed">❌ ${err.message}</p>`;
     }
 
+    const saveIdentityBtn = document.getElementById("saveIdentityContractBtn");
+    if (saveIdentityBtn) {
+        saveIdentityBtn.addEventListener("click", saveIdentityContract);
+    }
+
     // Generate button
     generateBtn.addEventListener("click", async () => {
+        if (generateBtn.disabled) return;
         const templateType = document.getElementById("templateType").value;
         const sceneId = sceneSelect.value;
         const platformId = platformSelect.value;
         const stylePrompt = document.getElementById("stylePrompt")?.value || "";
-        const mode = document.getElementById("generationMode")?.value || "strict_diffusion";
+        const mode = document.getElementById("generationMode")?.value || "composite";
+        const strictness = mode === "physical_consistency" ? "physical_consistency" : "pixel_lock";
         const confidenceThreshold = Number(document.getElementById("confidenceThreshold")?.value || 0.98);
+        const anchorLockMode = document.getElementById("anchorLockMode")?.value || "reposeable";
+        const crossValidation = document.getElementById("crossValidationToggle")?.checked || false;
 
         generateBtn.disabled = true;
         generateBtn.textContent = "⏳ 生成中...";
         generatingState.style.display = "block";
 
         try {
-            await API.generate(JOB_ID, templateType, sceneId, platformId, stylePrompt, mode, "pixel_lock", confidenceThreshold);
+            await API.generate(JOB_ID, templateType, sceneId, platformId, stylePrompt, mode, strictness, confidenceThreshold, anchorLockMode);
             pollGeneration(JOB_ID, genProgressFill);
         } catch (err) {
-            generatingState.innerHTML = `<p class="failed">❌ ${err.message}</p>`;
+            generatingState.innerHTML = `<p class="failed">❌ 生成启动失败：${err.message}</p>`;
             generateBtn.disabled = false;
             generateBtn.textContent = "🚀 开始生成";
         }
@@ -344,6 +383,158 @@ function renderAnalysis(analysis) {
     ).join("");
 }
 
+function renderIdentityContract(analysis) {
+    const contract = analysis.product_identity_contract || {};
+    const override = analysis.product_identity_contract_override || {};
+    const anchorCandidates = analysis.anchor_candidates || [];
+    const integrity = analysis.anchor_integrity || {};
+
+    const anchorSelect = document.getElementById("identityAnchorSelect");
+    if (anchorSelect) {
+        anchorSelect.innerHTML = anchorCandidates.map(c => {
+            const index = Number(c.source_image_index);
+            const label = `Image ${index + 1}${c.mask_path ? " - mask available" : " - no mask"}`;
+            return `<option value="${index}" ${c.selected ? "selected" : ""}>${label}</option>`;
+        }).join("") || `<option value="0">Image 1</option>`;
+        if (override.anchor_source_index !== undefined) {
+            anchorSelect.value = String(override.anchor_source_index);
+        }
+    }
+
+    setInputValue("identityKinds", listToLines(override.product_kinds || contract.product_kinds, ", "));
+    setInputValue("identityParts", listToLines(override.part_names || contract.part_names));
+    setInputValue("identityInstances", instanceLines(override.instances || contract.instances));
+    setInputValue("identityLogos", listToLines(override.logo_text_regions || contract.logo_text_regions));
+
+    const repeated = document.getElementById("identityAllowsRepeated");
+    if (repeated) {
+        repeated.checked = Boolean(
+            override.allows_repeated_instances ?? contract.allows_repeated_instances
+        );
+    }
+
+    const warnings = document.getElementById("identityWarnings");
+    const generateBtn = document.getElementById("generateBtn");
+    if (warnings) {
+        const reasonsDetail = integrity.reasons_detail || [];
+        // Fallback: if reasons_detail is missing, build flat entries from reasons
+        const detailEntries = reasonsDetail.length
+            ? reasonsDetail
+            : (integrity.reasons || contract.manual_confirmation_reasons || []).map(code => ({
+                code,
+                severity: "warning",
+                target_field: "",
+            }));
+
+        if (detailEntries.length) {
+            warnings.style.display = "block";
+            const badgesHtml = detailEntries.map(d => {
+                const sev = d.severity || "warning";
+                const target = d.target_field || "";
+                const onClick = target
+                    ? `onclick="focusIdentityField('${target}')" title="Click to jump to ${target}"`
+                    : `title="${d.code}"`;
+                return `<span class="severity-badge severity-${sev}" ${onClick} style="cursor:${target ? 'pointer' : 'default'}">${d.code}</span>`;
+            }).join("");
+
+            const hasCritical = detailEntries.some(d => d.severity === "critical");
+            warnings.innerHTML = `
+                <div class="warning-header">
+                    <strong>⚠️ Identity review required</strong>
+                </div>
+                <div class="severity-badges">${badgesHtml}</div>
+                <small>Please edit and save the Identity Contract below, then re-submit generation.</small>
+            `;
+            if (generateBtn) {
+                generateBtn.disabled = hasCritical;
+                generateBtn.title = hasCritical
+                    ? "Resolve critical issues and save the Identity Contract first (see warnings above)"
+                    : "";
+            }
+        } else {
+            warnings.style.display = "none";
+            warnings.innerHTML = "";
+            if (generateBtn) {
+                generateBtn.disabled = false;
+                generateBtn.title = "";
+            }
+        }
+    }
+}
+
+/** Focus a form field by id with a brief highlight animation. */
+function focusIdentityField(fieldId) {
+    const el = document.getElementById(fieldId);
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    el.focus();
+    el.classList.add("field-highlight");
+    setTimeout(() => el.classList.remove("field-highlight"), 2000);
+}
+
+async function saveIdentityContract() {
+    const status = document.getElementById("identitySaveStatus");
+    const button = document.getElementById("saveIdentityContractBtn");
+    if (status) status.textContent = "Saving...";
+    if (button) button.disabled = true;
+
+    const anchorValue = document.getElementById("identityAnchorSelect")?.value || "0";
+    const payload = {
+        anchor_source_index: Number(anchorValue),
+        product_kinds: splitList(document.getElementById("identityKinds")?.value || ""),
+        part_names: splitList(document.getElementById("identityParts")?.value || ""),
+        instances: splitList(document.getElementById("identityInstances")?.value || "").map((name, index) => ({
+            id: `manual_instance_${index + 1}`,
+            role: index === 0 ? "lock_primary_product" : "preserve_if_present",
+            name,
+            category: index === 0 ? "primary_product" : "product_part",
+            must_preserve: ["colors", "shape", "textures", "materials", "proportions"]
+        })),
+        logo_text_regions: splitList(document.getElementById("identityLogos")?.value || ""),
+        allows_repeated_instances: Boolean(document.getElementById("identityAllowsRepeated")?.checked),
+        override_note: "manual_identity_contract_editor"
+    };
+
+    try {
+        const response = await API.updateIdentityContract(JOB_ID, payload);
+        if (!currentAnalysisPayload) currentAnalysisPayload = { analysis: {} };
+        currentAnalysisPayload.analysis.product_identity_contract = response.product_identity_contract;
+        currentAnalysisPayload.analysis.product_identity_contract_override = response.product_identity_contract_override;
+        currentAnalysisPayload.analysis.anchor_integrity = response.anchor_integrity;
+        renderIdentityContract(currentAnalysisPayload.analysis);
+        if (status) status.textContent = "Saved.";
+    } catch (err) {
+        if (status) status.textContent = `Save failed: ${err.message}`;
+    } finally {
+        if (button) button.disabled = false;
+    }
+}
+
+function splitList(value) {
+    return String(value || "")
+        .split(/[\n,]+/)
+        .map(item => item.trim())
+        .filter(Boolean);
+}
+
+function listToLines(value, separator = "\n") {
+    return Array.isArray(value) ? value.map(v => String(v)).join(separator) : "";
+}
+
+function instanceLines(value) {
+    if (!Array.isArray(value)) return "";
+    return value.map(item => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object") return item.name || item.id || "";
+        return "";
+    }).filter(Boolean).join("\n");
+}
+
+function setInputValue(id, value) {
+    const el = document.getElementById(id);
+    if (el) el.value = value || "";
+}
+
 // ---- Results Page ----
 
 async function initResultsPage() {
@@ -457,18 +648,19 @@ function renderResults(data) {
         const target = trace.target_size ? `${trace.target_size.width}x${trace.target_size.height}` : "-";
         const scene = data.scene_verification || trace.scene_verification || {};
         const sceneScore = typeof scene.score === "number" ? scene.score.toFixed(3) : "-";
-        const sceneStatus = scene.passed === true ? "passed" : (scene.available === false ? "unavailable" : "failed");
+        const sceneStatus = scene.available === false ? "not checked" : (scene.passed === true ? "passed" : "failed");
         traceContainer.innerHTML = `
             <div class="info-grid">
                 <div class="info-item"><span class="label">Strategy</span><div class="value">${data.results?.strategy || "-"}</div></div>
                 <div class="info-item"><span class="label">Mode</span><div class="value">${data.results?.generation_mode || trace.generation_mode || "-"}</div></div>
                 <div class="info-item"><span class="label">Strictness</span><div class="value">${data.results?.strictness || trace.strictness || "-"}</div></div>
+                <div class="info-item"><span class="label">Anchor</span><div class="value">${data.results?.anchor_lock_mode || trace.anchor_lock_mode || "-"}</div></div>
                 <div class="info-item"><span class="label">Confidence</span><div class="value">${v?.confidence_score?.toFixed ? v.confidence_score.toFixed(3) : "-"}</div></div>
                 <div class="info-item"><span class="label">Threshold</span><div class="value">${data.results?.confidence_threshold ?? trace.verification_confidence_threshold ?? "-"}</div></div>
                 <div class="info-item"><span class="label">Latent Lock</span><div class="value">${data.results?.latent_lock_enabled ? "enabled" : "disabled"}</div></div>
                 <div class="info-item"><span class="label">Target Size</span><div class="value">${target}</div></div>
                 <div class="info-item"><span class="label">Fallback</span><div class="value">${fallback}</div></div>
-                <div class="info-item"><span class="label">Scene Match</span><div class="value">${sceneStatus} (${sceneScore})</div></div>
+                <div class="info-item"><span class="label">Scene Check</span><div class="value">${sceneStatus} (${sceneScore})</div></div>
                 <div class="info-item"><span class="label">Style</span><div class="value">${data.results?.style_prompt || "-"}</div></div>
             </div>
         `;

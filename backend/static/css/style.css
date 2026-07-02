@@ -312,6 +312,7 @@ header h1 {
 }
 
 .form-group select,
+.form-group input,
 .form-group textarea {
     width: 100%;
     padding: 10px 12px;
@@ -330,6 +331,79 @@ header h1 {
     min-height: 84px;
     font-family: inherit;
     line-height: 1.5;
+}
+
+.checkbox-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.9rem;
+    color: var(--text);
+    margin: 8px 0 12px;
+}
+
+.warning-panel {
+    padding: 12px;
+    border: 1px solid #FBBF24;
+    background: #FFFBEB;
+    color: #92400E;
+    border-radius: 8px;
+    font-size: 0.9rem;
+    margin-bottom: 16px;
+}
+
+.warning-panel .warning-header {
+    margin-bottom: 8px;
+}
+
+.severity-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 8px;
+}
+
+.severity-badge {
+    display: inline-block;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    font-family: monospace;
+    transition: transform 0.15s, box-shadow 0.15s;
+}
+
+.severity-badge:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 2px 6px rgba(0,0,0,0.15);
+}
+
+.severity-critical {
+    background: #FEE2E2;
+    color: #991B1B;
+    border: 1px solid #FECACA;
+}
+
+.severity-warning {
+    background: #FEF3C7;
+    color: #92400E;
+    border: 1px solid #FDE68A;
+}
+
+.severity-info {
+    background: #DBEAFE;
+    color: #1E40AF;
+    border: 1px solid #BFDBFE;
+}
+
+/* Flash highlight when a field is focused from a badge click */
+@keyframes field-pulse {
+    0%, 100% { border-color: var(--border); box-shadow: none; }
+    50% { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.2); }
+}
+
+.field-highlight {
+    animation: field-pulse 0.6s ease-in-out 3;
 }
 
 /* Compare */

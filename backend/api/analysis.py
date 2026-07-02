@@ -3,11 +3,30 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
 
 from backend.models.job import JobStatus
 from backend.services.orchestrator import orchestrator
+from backend.services.anchor_integrity import AnchorIntegrityChecker
 
 router = APIRouter(prefix="/api", tags=["Analysis"])
+
+
+class IdentityContractUpdateRequest(BaseModel):
+    product_kinds: list[str] | None = None
+    part_names: list[str] | None = None
+    material_names: list[str] | None = None
+    texture_names: list[str] | None = None
+    logo_text_regions: list[str] | None = None
+    must_preserve: list[str] | None = None
+    instances: list[dict] | None = None
+    part_evidence: list[dict] | None = None
+    allows_repeated_instances: bool | None = None
+    inventory_policy: str | None = None
+    verification_gates: list[str] | None = None
+    manual_confirmation_reasons: list[str] | None = None
+    anchor_source_index: int | None = None
+    override_note: str | None = None
 
 
 @router.get("/analysis/{job_id}")
@@ -92,6 +111,12 @@ async def get_analysis(job_id: str):
                     }
                     for item in profile.image_relationships
                 ],
+                "product_identity_contract": job.product_identity_contract,
+                "product_identity_contract_override": job.product_identity_contract_override,
+                "cross_validation_enabled": job.cross_validation_enabled,
+                "cross_validation_report": job.cross_validation_report,
+                "anchor_candidates": _anchor_candidates(job),
+                "anchor_integrity": _anchor_integrity(job),
             }
 
     return response
@@ -108,3 +133,86 @@ async def update_analysis(job_id: str, corrections: dict):
     job.analysis_corrections = corrections
 
     return {"status": "ok", "message": "Analysis corrections saved"}
+
+
+@router.get("/jobs/{job_id}/identity-contract")
+async def get_identity_contract(job_id: str):
+    job = orchestrator.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return {
+        "job_id": job_id,
+        "product_identity_contract": job.product_identity_contract,
+        "product_identity_contract_override": job.product_identity_contract_override,
+        "anchor_candidates": _anchor_candidates(job),
+        "anchor_integrity": _anchor_integrity(job),
+    }
+
+
+@router.patch("/jobs/{job_id}/identity-contract")
+async def update_identity_contract(
+    job_id: str,
+    request: IdentityContractUpdateRequest,
+):
+    job = orchestrator.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    override = dict(job.product_identity_contract_override)
+    payload = request.model_dump(exclude_none=True)
+    anchor_index = payload.get("anchor_source_index")
+    if anchor_index is not None:
+        if int(anchor_index) < 0 or int(anchor_index) >= max(1, len(job.image_paths)):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid anchor_source_index: {anchor_index}",
+            )
+        payload["anchor_source_index"] = int(anchor_index)
+        if int(anchor_index) < len(job.image_paths):
+            payload["anchor_image_path"] = job.image_paths[int(anchor_index)]
+        if int(anchor_index) < len(job.all_mask_paths):
+            mask_path = job.all_mask_paths[int(anchor_index)].get("product")
+            if mask_path:
+                payload["anchor_mask_path"] = str(mask_path)
+
+    override.update(payload)
+    merged = orchestrator._contract_builder.merge_override(
+        job.product_identity_contract,
+        override,
+    )
+    job.update(
+        product_identity_contract_override=override,
+        product_identity_contract=merged,
+    )
+    return {
+        "status": "ok",
+        "product_identity_contract": job.product_identity_contract,
+        "product_identity_contract_override": job.product_identity_contract_override,
+        "anchor_integrity": _anchor_integrity(job),
+    }
+
+
+def _anchor_candidates(job) -> list[dict]:
+    candidates: list[dict] = []
+    for index, path in enumerate(job.image_paths):
+        mask_path = ""
+        if index < len(job.all_mask_paths):
+            mask_path = str(job.all_mask_paths[index].get("product", "") or "")
+        candidates.append(
+            {
+                "source_image_index": index,
+                "image_path": path,
+                "mask_path": mask_path,
+                "selected": index == orchestrator._anchor_source_index(job),
+            }
+        )
+    return candidates
+
+
+def _anchor_integrity(job) -> dict:
+    return AnchorIntegrityChecker().check(
+        image_paths=job.image_paths,
+        all_mask_paths=job.all_mask_paths,
+        selected_anchor_index=orchestrator._anchor_source_index(job),
+        product_identity_contract=job.product_identity_contract,
+    )

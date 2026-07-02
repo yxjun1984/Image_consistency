@@ -19,12 +19,12 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_ex
 from backend.config import settings
 
 
-def _encode_image(image_path: str, max_dim: int = 768) -> str:
+def _encode_image(image_path: str, max_dim: int = 1536) -> str:
     """Read image, resize to max_dim, return base64 data URI.
 
     Args:
         image_path: Absolute path to the image file.
-        max_dim: Maximum dimension in pixels (default 768 to keep payload small).
+        max_dim: Maximum dimension in pixels (default 1536 for Qwen VL series).
 
     Returns:
         Base64 data URI string (data:image/jpeg;base64,...).
@@ -49,11 +49,43 @@ def _encode_image(image_path: str, max_dim: int = 768) -> str:
     return f"data:image/jpeg;base64,{b64}"
 
 
-VLM_SYSTEM_PROMPT = """You are a product image analysis system. Your output will directly control image generation parameters.
+def _repair_vlm_json(raw: str) -> str:
+    """Repair truncated JSON by closing unbalanced braces/brackets and unterminated strings.
+
+    With response_format=json_object, qwen3.6 almost always produces valid JSON.
+    The remaining failure mode is truncation when max_tokens cuts off mid-stream.
+    """
+    import re as _re
+
+    text = raw.strip()
+    if not text:
+        return raw  # Return original so the caller sees the actual error
+
+    # 1. Remove trailing commas before closing brackets/braces
+    text = _re.sub(r",\s*([}\]])", r"\1", text)
+
+    # 2. Close unterminated strings (missing trailing quote) at the very end
+    text = _re.sub(
+        r'"([^"\n\[\]{}]+)$',
+        r'"\1"',
+        text,
+        flags=_re.MULTILINE,
+    )
+
+    # 3. Close unbalanced braces/brackets
+    brace_count = text.count("{") - text.count("}")
+    bracket_count = text.count("[") - text.count("]")
+    if brace_count > 0 or bracket_count > 0:
+        text = text.rstrip(", \t\n\r")
+        text += "]" * bracket_count + "}" * brace_count
+
+    return text
+
+
+VLM_SYSTEM_PROMPT = """You are a product image analysis system that outputs only valid JSON.
 Analyze the uploaded product image(s) with EXTREME precision.
 
-You MUST respond with valid JSON only, following the exact schema below.
-Do NOT include any text outside the JSON object.
+IMPORTANT: Always output a single valid JSON object. Never truncate. Never write text outside the JSON.
 
 {
   "product_profile": {
@@ -133,6 +165,16 @@ class VLMClient:
         self.api_key = settings.dashscope_api_key
         self.model = settings.vlm_model_name
         self._client: httpx.AsyncClient | None = None
+        # Cache feature check so we don't hit the API on every call
+        self._json_mode_supported: bool | None = None
+
+    @staticmethod
+    def _response_format() -> dict[str, str]:
+        """response_format=json_object for OpenAI-compatible APIs.
+
+        Dashscope qwen3.6 supports this; if future providers don't, override.
+        """
+        return {"type": "json_object"}
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -194,6 +236,12 @@ class VLMClient:
                 "people/body parts, and background objects, and describe whether each "
                 "non-primary object should be preserved, editable scene context, excluded "
                 "from generation, or only used as reference evidence."
+                "\n\n"
+                "If you detect a SET / KIT / BUNDLE product (e.g. manicure set, "
+                "tool kit, cosmetic collection, tea set, cutlery set), inventory EVERY "
+                "visible item as a separate detected_objects entry with a clear name, "
+                "even when the object role is unknown. The pipeline needs the full "
+                "item list in order to auto-approve the identity contract."
             ),
         })
 
@@ -207,6 +255,7 @@ class VLMClient:
             "messages": messages,
             "temperature": 0.0,
             "max_tokens": 8192,
+            "response_format": self._response_format(),
         }
 
         client = await self._get_client()
@@ -226,15 +275,25 @@ class VLMClient:
         # Attempt to parse JSON from response
         try:
             result = json.loads(raw_content)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as _json_err:
             # Try to extract JSON from markdown code block
             match = re.search(r"```(?:json)?\s*\n?(.*?)\n?```", raw_content, re.DOTALL)
             if match:
-                result = json.loads(match.group(1))
+                try:
+                    result = json.loads(match.group(1))
+                except json.JSONDecodeError:
+                    raise ValueError(
+                        f"VLM returned non-JSON in code block: {match.group(1)[:500]}"
+                    ) from _json_err
             else:
-                raise ValueError(
-                    f"VLM returned non-JSON response: {raw_content[:500]}"
-                )
+                # Last resort: try to fix truncated JSON
+                repaired = _repair_vlm_json(raw_content)
+                try:
+                    result = json.loads(repaired)
+                except json.JSONDecodeError:
+                    raise ValueError(
+                        f"VLM returned non-JSON response: {raw_content[:800]}"
+                    ) from _json_err
 
         result["raw_vlm_response"] = raw_content
         return result

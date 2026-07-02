@@ -24,6 +24,8 @@ class VerificationResult:
     confidence_score: float = 0.0
     confidence_threshold: float = 0.0
     diff_heatmap_path: str | None = None
+    failure_reason: str = ""
+    geometry: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

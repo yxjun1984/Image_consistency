@@ -16,6 +16,8 @@ class PromptIntent:
     composition: str = ""
     style: str = ""
     forbidden: list[str] = field(default_factory=list)
+    scene_requirements: list[str] = field(default_factory=list)
+    allows_product_multiplicity: bool = False
     product_interaction: bool = False
     needs_people: bool = False
 
@@ -28,6 +30,8 @@ class PromptIntent:
             or self.composition
             or self.style
             or self.forbidden
+            or self.scene_requirements
+            or self.allows_product_multiplicity
             or self.product_interaction
             or self.needs_people
         )
@@ -41,6 +45,8 @@ class PromptIntent:
             "composition": self.composition,
             "style": self.style,
             "forbidden": list(self.forbidden),
+            "scene_requirements": list(self.scene_requirements),
+            "allows_product_multiplicity": self.allows_product_multiplicity,
             "product_interaction": self.product_interaction,
             "needs_people": self.needs_people,
         }

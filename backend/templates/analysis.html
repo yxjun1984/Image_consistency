@@ -48,6 +48,39 @@
                 </section>
 
                 <section class="card">
+                    <h2>Identity Contract</h2>
+                    <div id="identityWarnings" class="warning-panel" style="display:none;"></div>
+                    <div class="form-group">
+                        <label>Authoritative Anchor Image</label>
+                        <select id="identityAnchorSelect"></select>
+                    </div>
+                    <div class="form-group">
+                        <label>Product Kinds</label>
+                        <input id="identityKinds" type="text" placeholder="generic, layered, set, transparent, fuzzy, text_logo">
+                    </div>
+                    <div class="form-group">
+                        <label>Part Names</label>
+                        <textarea id="identityParts" rows="3" placeholder="base plate&#10;hinge&#10;support arm"></textarea>
+                    </div>
+                    <div class="form-group">
+                        <label>Instance Inventory</label>
+                        <textarea id="identityInstances" rows="3" placeholder="primary product&#10;accessory or kit item"></textarea>
+                    </div>
+                    <div class="form-group">
+                        <label>Text / Logo Regions</label>
+                        <textarea id="identityLogos" rows="2" placeholder="front label ACME&#10;side printed warning"></textarea>
+                    </div>
+                    <label class="checkbox-row">
+                        <input id="identityAllowsRepeated" type="checkbox">
+                        Allow repeated locked product instances
+                    </label>
+                    <button class="btn btn-secondary" id="saveIdentityContractBtn" type="button">
+                        Save Identity Contract
+                    </button>
+                    <div id="identitySaveStatus" class="status-text"></div>
+                </section>
+
+                <section class="card">
                     <h2>推荐场景</h2>
                     <div class="scene-grid" id="sceneGrid"></div>
                 </section>
@@ -66,10 +99,24 @@
                     <div class="form-group">
                         <label>Generation Mode</label>
                         <select id="generationMode">
+                            <option value="composite">Composite Pixel Lock Background</option>
                             <option value="strict_diffusion">Strict Diffusion Pixel Lock</option>
-                            <option value="composite">Composite Physical Background</option>
+                            <option value="physical_consistency">Physical Consistency (No Pixel Paste-Back)</option>
                         </select>
                     </div>
+
+                    <div class="form-group">
+                        <label>Product Anchor Lock</label>
+                        <select id="anchorLockMode">
+                            <option value="reposeable">Reposeable Identity Lock</option>
+                            <option value="rigid">Rigid Position Lock</option>
+                        </select>
+                    </div>
+
+                    <label class="checkbox-row">
+                        <input id="crossValidationToggle" type="checkbox">
+                        跨图片一致性交叉验证 (多图上传时检查是否为同一产品)
+                    </label>
 
                     <div class="form-group">
                         <label>Product Confidence Threshold</label>

@@ -39,10 +39,27 @@ class PromptIntentParser:
         ("Hiking", ("hike", "hiking", "camping", "户外徒步", "徒步", "露营")),
         ("Gifting", ("gift", "gifting", "present", "送礼", "礼物", "赠送")),
         ("Playing", ("playing", "play", "玩耍", "互动")),
+        (
+            "Trimming nails",
+            (
+                "trim nails",
+                "trimming nails",
+                "nail trimming",
+                "clip nails",
+                "clipping nails",
+                "cut nails",
+                "cutting nails",
+                "修剪指甲",
+                "剪指甲",
+                "剪宝宝指甲",
+                "修甲",
+            ),
+        ),
     )
 
     SETTING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("home lifestyle", ("home", "living room", "家居", "居家", "客厅", "温馨家")),
+        ("organized shoe cabinet / closet", ("shoe cabinet", "shoe closet", "closet", "entryway cabinet", "鞋柜", "鞋架", "玄关柜", "衣柜", "收纳柜")),
         ("kitchen", ("kitchen", "counter", "厨房", "料理台", "台面")),
         ("office", ("office", "desk", "workplace", "办公室", "办公桌", "工位")),
         ("outdoor", ("outdoor", "outside", "park", "户外", "公园", "露营")),
@@ -69,6 +86,8 @@ class PromptIntentParser:
     COMPOSITION_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("close-up", ("close-up", "close up", "macro", "特写", "近景")),
         ("wide scene", ("wide", "full scene", "全景", "大场景")),
+        ("full cabinet storage display", ("full cabinet", "filled with", "full of", "rows of", "many racks", "multi-layer", "multiple shelves", "满是", "整柜", "多层", "每层", "一层", "二层", "第一层", "第二层")),
+        ("paired shoes display", ("pair of shoes", "paired shoes", "leather shoes", "皮鞋", "一双", "成双", "两只", "另一只")),
         ("flat lay", ("flat lay", "top view", "俯拍", "平铺")),
         ("product centered", ("centered", "center", "居中", "正中")),
         ("detail page", ("detail page", "详情页", "主图")),
@@ -93,6 +112,10 @@ class PromptIntentParser:
         "喂",
         "喝",
         "倒",
+        "剪",
+        "修剪",
+        "剪指甲",
+        "修剪指甲",
     )
 
     PEOPLE_TERMS: tuple[str, ...] = (
@@ -142,6 +165,8 @@ class PromptIntentParser:
         settings = cls._match_rules(text, cls.SETTING_RULES)
         styles = cls._match_rules(text, cls.STYLE_RULES)
         compositions = cls._match_rules(text, cls.COMPOSITION_RULES)
+        scene_requirements = cls._scene_requirement_lines(text)
+        allows_product_multiplicity = cls._allows_product_multiplicity(text)
 
         people_mentioned = cls._contains_any(text, cls.PEOPLE_TERMS)
         people_forbidden = cls._contains_any(forbidden_text, cls.PEOPLE_TERMS)
@@ -156,6 +181,7 @@ class PromptIntentParser:
                 "Using product",
                 "Pouring",
                 "Drinking",
+                "Trimming nails",
             }
         )
 
@@ -167,6 +193,8 @@ class PromptIntentParser:
             composition=", ".join(compositions),
             style=", ".join(styles),
             forbidden=forbidden,
+            scene_requirements=scene_requirements,
+            allows_product_multiplicity=allows_product_multiplicity,
             product_interaction=product_interaction,
             needs_people=needs_people,
         )
@@ -190,6 +218,53 @@ class PromptIntentParser:
     @staticmethod
     def _contains_any(text: str, terms: tuple[str, ...]) -> bool:
         return any(term.lower() in text for term in terms)
+
+    @classmethod
+    def _allows_product_multiplicity(cls, text: str) -> bool:
+        return cls._contains_any(
+            text,
+            (
+                "full of",
+                "filled with",
+                "many",
+                "multiple",
+                "rows of",
+                "multi-layer",
+                "capacity",
+                "满是",
+                "整柜",
+                "很多",
+                "多个",
+                "多层",
+                "每层",
+                "第一层",
+                "第二层",
+            ),
+        )
+
+    @classmethod
+    def _scene_requirement_lines(cls, text: str) -> list[str]:
+        requirements: list[str] = []
+        if cls._contains_any(text, ("shoe cabinet", "shoe closet", "鞋柜", "鞋架")):
+            requirements.append(
+                "Show an actual shoe cabinet or closet environment, not a studio product-only shot."
+            )
+        if cls._allows_product_multiplicity(text):
+            requirements.append(
+                "Show a full, organized storage scene with multiple visible rack positions or repeated same-product instances when needed for capacity."
+            )
+        if cls._contains_any(text, ("leather shoes", "皮鞋")):
+            requirements.append("Include leather shoes as the shoe type requested by the user.")
+        if cls._contains_any(
+            text,
+            ("pair of shoes", "paired shoes", "一双", "成双", "两只", "另一只", "第一层", "第二层"),
+        ):
+            requirements.append(
+                "Show paired shoes coherently: the two shoes should read as one complete pair across the requested rack levels."
+            )
+        if cls._contains_any(text, ("organized", "orderly", "neat", "有序", "井然有序", "整齐")):
+            requirements.append("Keep the cabinet visually orderly and organized.")
+        return requirements
 
     @staticmethod
     def _sanitize_style_prompt(style_prompt: str | None, max_len: int = 300) -> str:
