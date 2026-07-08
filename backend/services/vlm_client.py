@@ -111,7 +111,8 @@ IMPORTANT: Always output a single valid JSON object. Never truncate. Never write
       "summary": "brief description of everything visible in this source image",
       "primary_product_visible": true,
       "primary_product_view": "front view / side view / detail close-up / packaging view / usage view",
-      "background_context": "plain studio, room, hand-held, tabletop, etc."
+      "background_context": "plain studio, room, hand-held, tabletop, etc.",
+      "product_bbox": [0.15, 0.10, 0.75, 0.90]
     }
   ],
   "detected_objects": [
@@ -236,6 +237,11 @@ class VLMClient:
                 "people/body parts, and background objects, and describe whether each "
                 "non-primary object should be preserved, editable scene context, excluded "
                 "from generation, or only used as reference evidence."
+                "\n\n"
+                "product_bbox: for each image, output the normalized bounding box of the "
+                "primary product as [x1, y1, x2, y2] where all values are in [0, 1]. "
+                "The bbox must tightly enclose the product including all its parts. "
+                "If the primary product is not visible, set product_bbox to null."
                 "\n\n"
                 "If you detect a SET / KIT / BUNDLE product (e.g. manicure set, "
                 "tool kit, cosmetic collection, tea set, cutlery set), inventory EVERY "

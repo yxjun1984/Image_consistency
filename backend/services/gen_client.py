@@ -214,10 +214,66 @@ class GenerationClient:
         part_relations: list[dict],
         identity_embedding_path: str | None,
     ) -> bytes:
-        image_png, mask_png, inverted_mask_png = self._build_mouxihub_edit_assets(
-            product_layer_path=product_layer_path,
-            product_mask_path=product_mask_path,
-        )
+        """Generate via Mouxihub edits API.
+
+        Scheme A: the canvas sent to Mouxihub has the product region filled
+        with a neutral color. Mouxihub paints the scene into the whole canvas
+        (the edit mask allows editing everywhere). The local compositor then
+        pastes the reference product back — product identity is guaranteed
+        locally.
+
+        The mask is inverted from the old approach: now the entire canvas is
+        editable. The product layer on the canvas provides positional context
+        (so the model knows where to place shadows/surfaces) but the product
+        is painted over with a neutral fill to prevent the model from trying
+        to "preserve" it.
+        """
+        import cv2
+        import numpy as np
+
+        mode = getattr(settings, "remote_edit_mode", "protect")
+        if mode == "protect":
+            # Product-visible canvas + protect mask: the model SEES the real
+            # product and generates a prompt-faithful scene around a protected
+            # region. Identity is carried by the model + prompt and verified —
+            # not pasted. (No paste-back on this path.)
+            image_png, mask_png, inverted_png = self._build_mouxihub_edit_assets(
+                product_layer_path=product_layer_path,
+                product_mask_path=product_mask_path,
+            )
+            remote_masked_edit = True
+            self._save_edit_assets_locally(image_png, mask_png, inverted_png)
+        else:
+            # Legacy scheme-A: gray placeholder + edit-everywhere.
+            layer = Image.open(product_layer_path).convert("RGBA")
+            mask = Image.open(product_mask_path).convert("L").resize(
+                layer.size, Image.Resampling.LANCZOS
+            )
+            product_alpha = mask.point(lambda value: 255 if value > 24 else 0)
+            scene_canvas = Image.new("RGBA", layer.size, (255, 255, 255, 255))
+            product_mask_arr = np.array(product_alpha, dtype=np.uint8)
+            product_bool = product_mask_arr > 127
+            gray_layer = np.full(
+                (layer.size[1], layer.size[0], 4), (128, 128, 128, 255), dtype=np.uint8
+            )
+            scene_canvas_arr = np.array(scene_canvas)
+            scene_canvas_arr[product_bool] = gray_layer[product_bool]
+            feathered = cv2.GaussianBlur(
+                product_mask_arr.astype(np.float32), (5, 5), sigmaX=1.5
+            )
+            feathered_bool = feathered > 20
+            scene_canvas_arr[feathered_bool] = gray_layer[feathered_bool]
+            scene_canvas = Image.fromarray(scene_canvas_arr, "RGBA")
+            edit_mask = Image.new("RGBA", layer.size, (255, 255, 255, 0))
+            canvas_buf = io.BytesIO()
+            mask_buf = io.BytesIO()
+            scene_canvas.save(canvas_buf, format="PNG", optimize=True, compress_level=9)
+            edit_mask.save(mask_buf, format="PNG", optimize=True, compress_level=9)
+            image_png = canvas_buf.getvalue()
+            mask_png = mask_buf.getvalue()
+            remote_masked_edit = False
+            self._save_edit_assets_locally(image_png, mask_png, mask_png)
+
         data = {
             "model": self.model,
             "prompt": self._append_mouxihub_grounding_manifest(
@@ -229,16 +285,15 @@ class GenerationClient:
                 material_map_paths=material_map_paths,
                 part_relations=part_relations,
                 identity_embedding_path=identity_embedding_path,
-                remote_masked_edit=True,
+                remote_masked_edit=remote_masked_edit,
             ),
-            "n": "3",
             "size": size,
             "quality": quality,
             "style": style,
         }
         files = {
-            "image": ("product_locked_canvas.png", image_png, "image/png"),
-            "mask": ("editable_background_mask.png", mask_png, "image/png"),
+            "image": ("scene_canvas.png", image_png, "image/png"),
+            "mask": ("editable_mask.png", mask_png, "image/png"),
         }
         if reference_image_path:
             files["reference_image"] = (
@@ -256,11 +311,6 @@ class GenerationClient:
                 self._image_file_bytes(ref_path, role="reference_image"),
                 "image/png",
             )
-
-        # Save canvas + masks locally for post-failure inspection.
-        # The generation trace can record file paths so operators can verify
-        # the canvas quality when product confidence is unexpectedly low.
-        self._save_edit_assets_locally(image_png, mask_png, inverted_mask_png)
 
         response = await client.post("v1/images/edits", data=data, files=files)
         self._print_mouxihub_response(
@@ -426,6 +476,22 @@ class GenerationClient:
         edit_mask = Image.new("RGBA", layer.size, (255, 255, 255, 0))
         preserve = Image.new("RGBA", layer.size, (0, 0, 0, 255))
         edit_mask.paste(preserve, (0, 0), protected_alpha)
+
+        # --- Mask validity assertion ---
+        # The Mouxihub edits API uses mask alpha to decide what to preserve:
+        #   - alpha=255 (opaque) → protected, must be left unchanged
+        #   - alpha=0   (transparent) → editable, scene is generated here
+        # Guard against a degenerate mask where the protected region is < 1% of
+        # the canvas, which means the model has effectively no product to lock.
+        mask_arr = np.array(edit_mask)
+        protected_pixels = int((mask_arr[:, :, 3] > 127).sum())
+        total_pixels = mask_arr.shape[0] * mask_arr.shape[1]
+        protected_ratio = protected_pixels / total_pixels if total_pixels else 0.0
+        if protected_ratio < 0.01:
+            raise ValueError(
+                f"Edit mask has no meaningful protected region "
+                f"({protected_pixels}/{total_pixels} = {protected_ratio:.4f})"
+            )
 
         image_buf = io.BytesIO()
         mask_buf = io.BytesIO()

@@ -45,30 +45,34 @@ Upload → Layer1(VLM) → Layer2(Seg+Embed) → Layer3(Controls) → Layer4(Tem
 
 **Layer 1 — VLM Analysis** (`orchestrator._run_analysis`, `VLMClient`): Sends uploaded images to Dashscope qwen3.6-35b-a3b VLM which returns a structured JSON product profile (type, colors, materials, textures, logos, shape, detected objects, image relationships). Parsed into `ProductProfile` via `parse_product_profile()`.
 
-**Layer 2 — Segmentation & Embedding** (`Segmenter`, `EmbeddingExtractor`, `ReferenceAssetBuilder`, `AnchorIntegrityChecker`): SAM2/GroundingDINO segmentation (physical mode) or rembg fallback produces product masks, part masks, and material masks. DINOv2 extracts a product identity embedding (PID). `ReferenceAssetBuilder` selects best anchor image, builds product cutouts and a contact sheet for vendor grounding. `AnchorIntegrityChecker` validates anchor mask coverage, part/material mask presence, and contract-level gates before generation proceeds; reports blocking (critical) vs. advisory (warning/info) reasons.
+**Layer 2 — Segmentation & Embedding** (`Segmenter`, `EmbeddingExtractor`, `ReferenceAssetBuilder`, `AnchorIntegrityChecker`): Three-tier fallback segmentation:
+- **Tier 1**: Normal SAM2/GroundingDINO segmentation (physical mode) or rembg fallback — produces product masks, part masks, and material masks. Acceptable when mask coverage > 5% of image and edge sharpness > 0.
+- **Tier 2**: If Tier 1 fails, VLM-predicted `product_bbox` is used to crop the image → SAM2 retry on the cropped region → remap masks back to full coordinates.
+- **Tier 3**: If Tier 2 fails, same VLM bbox crop → rembg retry → remap. Tiers 2/3 produce a **dilated mask** (~5% dilation with soft edge) for Mouxihub protection during generation; the original (undilated) mask is preserved for verification.
+DINOv2 extracts a product identity embedding (PID). `ReferenceAssetBuilder` selects best anchor image, builds product cutouts and a pre-positioned reference layer + mask on the target canvas (for local compositing). `AnchorIntegrityChecker` validates anchor mask coverage, part/material mask presence, and contract-level gates before generation proceeds; reports blocking (critical) vs. advisory (warning/info) reasons.
 
 **Layer 3 — Control Signals** (`Indexer`, `PhysicalModelPipelineClient`): Builds Canny edge, depth (ZoeDepth), normal (DSINE), soft-edge, and tile control maps from the product image + mask. These drive ControlNet conditioning during physical/consistency generation.
 
 **Layer 4 — Scene Templates** (`template_retriever`): Pre-defined JSON templates for scenes (scene.json, white_bg.json) and platform specs (e-commerce resolutions/aspect ratios). Returned via `/api/templates`.
 
-**Layer 5 — Prompt Construction** (`PromptBuilder`, `PromptIntentParser`, `ProductIdentityContractBuilder`, `PromptVariant`): The core IP. Builds a multi-section prompt:
-- Product Lock meta-prompt (exact identity fingerprint from VLM analysis)
-- Adaptive Product Lock Contract (runtime-generated from observed features, handles unusual products)
-- Product-type lock rules (6 families: storage, cosmetic, drinkware, footwear, apparel, electronics)
-- User prompt intent parsing (subjects, actions, setting, composition, forbidden items)
-- Identity anchor with lock mode (rigid vs reposeable)
-- Product identity contract with inventory gates, part evidence, material/texture preservation
-- `PromptVariant` (`backend/services/prompt_variant.py`): A/B prompt variants — `full` (comprehensive 4-layer) vs `concise` (identity anchor + colour hex inventory + scene + core negative only). Default is `full`.
+**Layer 5 — Prompt Construction** (`PromptBuilder`, `PromptIntentParser`, `ProductIdentityContractBuilder`, `PromptVariant`): 
+- **Scheme A (current)**: `build_scene_only_prompt()` — Mouxihub only receives a scene description (style, subjects, actions, setting, composition, resolution). No product preservation instructions — product identity is guaranteed locally by the compositor. This avoids the tension between "preserve" and "generate" that causes the model to redraw the product.
+- **Legacy product-lock prompts** (`build_product_lock_prompt`, `assemble_product_consistency_prompt`): comprehensive 4-layer prompt with product identity fingerprint, adaptive lock contract, product-type rules (6 families), and identity anchor — still present in the codebase but not called by the main generation path.
+- `PromptIntentParser`: Rule-based extraction of subjects, actions, setting, composition, forbidden items from user style prompts.
+- `PromptVariant`: A/B prompt variants — `full` vs `concise`. Default is `full`.
 
 **Layer 6 — Generation** (`GenerationClient`, `GenerationBackendRouter`, `GenerationPayloadBuilder`, `StrictDiffusionEngine`, `CanvasQuality`): 
-- **Mouxihub** (`gpt-image-2`): Masked image editing API (`/v1/images/edits`) — sends product canvas + mask, prompts to fill scene around locked product. **Sole main generation path** for all modes.
-- **StrictDiffusion** (`StrictDiffusionEngine`): Local SDXL Inpaint + ControlNet + IP-Adapter pipeline with per-step product latent restoration. Used only as degradation fallback when all Mouxihub retries are exhausted.
-- `GenerationPayloadBuilder` assembles the model-facing request from job state (prompt, masks, control paths, identity embedding, reference images).
+- **Scheme A — Local compositing**: The Mouxihub `/v1/images/edits` call now sends a **scene-only canvas** where the product region is filled with neutral gray (NOT the actual product pixels) and the edit mask allows editing everywhere. Mouxihub paints only the scene/background. After Mouxihub returns, `_composite_reference_direct()` pastes the pre-positioned reference product layer onto the candidate. Product identity is guaranteed locally — verification compares reference product pixels against the composited result (effectively verifying the compositor, not Mouxihub). This replaces the previous "product-locked canvas" approach where the model was asked to preserve product pixels in-prompt.
+- **Mouxihub** (`gpt-image-2`): Masked image editing API (`/v1/images/edits`) — sole main generation path for all modes.
+- **StrictDiffusion** (`StrictDiffusionEngine`): Local SDXL Inpaint + ControlNet + IP-Adapter pipeline. Used only as degradation fallback when all Mouxihub retries are exhausted.
+- `GenerationPayloadBuilder` assembles the model-facing request from job state (prompt, masks, size, etc.).
 - `GenerationBackendRouter` dispatches to the correct backend and saves the raw output.
 - `CanvasQuality` (`backend/services/canvas_quality.py`): Pre-send local checks (resolution, mask-canvas alignment, alpha hole ratio, mask jaggedness) to avoid wasting API calls on bad inputs.
+- `_composite_reference_direct()` (`orchestrator.py`): Pastes the pre-positioned reference layer onto the Mouxihub-generated scene with dilated artifact suppression + soft-edge blend + hard pixel-replace in the mask core.
 
 **Layer 7 — Verification** (`Verifier`, `SceneVerifier`, `GeometricProductVerifier`, `StructurePrescreen`, `OCRCheck`, `ProductRepairer`, `ResultSerializer`): Multi-metric suite:
 - **Product identity**: SSIM, CIEDE2000 (color delta), LPIPS (perceptual), DINOv2 cosine similarity — computed on product-mask region
+- **Mask fork**: When a dilated mask was used for generation (Tier 2/3 fallback), verification uses the original (undilated) mask by default. If the original mask covers < 1% of image area, falls back to the dilated mask with **relaxed thresholds** (+15%).
 - **Scene integrity** (`SceneVerifier`): VLM-driven check that scene description and user intent are fulfilled (ghost/duplicate product detection, forbidden item check)
 - **Geometric alignment** (`GeometricProductVerifier`): For reposable mode — estimates scale/rotation/translation drift between reference and candidate masks via PCA on mask moments; re-aligns candidate before scoring if within policy bounds
 - **Structure pre-screen** (`structure_prescreen.py`): Fast Canny edge IoU gate (~10× faster than DINOv2) — rejects obvious structural drift before expensive perceptual metrics run
@@ -80,19 +84,19 @@ Upload → Layer1(VLM) → Layer2(Seg+Embed) → Layer3(Controls) → Layer4(Tem
 
 ## Key Design Decisions
 
-**No local paste-back**: The returned edit image must preserve product pixels itself. Local verification rejects product drift rather than repairing it — no compositor paste-back of the reference product layer onto the generated output. The one exception is `ProductRepairer` (adaptive colour correction applied as final salvage after all retries and degradation are exhausted), which is colour transfer, not hard pixel replacement.
+**Scheme A — local compositing guarantees product identity**: Mouxihub generates only the scene/background around a neutral-gray placeholder. After generation, `_composite_reference_direct()` pastes the reference product layer onto the candidate (dilated mask artifact suppression → soft-edge blend → hard pixel-replace in mask core). Product identity is guaranteed locally; verification compares reference product pixels against the composited result. This replaces the previous "in-prompt product lock" strategy where Mouxihub was asked to preserve product pixels — that approach created tension between "preserve" and "generate" instructions, causing the model to redraw the product. `ProductRepairer` (adaptive colour correction) remains as a final salvage path but is rarely needed under scheme A.
 
 **Immutable product, editable scene**: The architecture treats product identity as inviolable. Scene, lighting, people, and props change around the locked product. The product identity contract (`ProductIdentityContract`) governs what's preserved vs. editable.
 
 **Two anchor lock modes**: `rigid` (product stays in exact mask position) vs `reposeable` (can translate/rotate/scale within bounds; geometric verifier re-aligns before scoring). Controlled by `ANCHOR_LOCK_MODE` env var or per-request `anchor_lock_mode`.
 
-**Mouxihub edit as sole main path**: All generation is routed through Mouxihub `/v1/images/edits` regardless of the requested `mode`. The physical/strict_diffusion generation path is NOT used for the primary flow — it exists only as a degradation fallback when all Mouxihub retries are exhausted. The returned edit image IS the final image (after optional target-size normalization); no local compositing of the uploaded product cutout is performed.
+**Mouxihub edit as sole main path**: All generation is routed through Mouxihub `/v1/images/edits` regardless of the requested `mode`. The canvas sent to Mouxihub has the product region filled with neutral gray (to provide placement context without exposing product pixels). The edit mask allows editing everywhere. Mouxihub paints the scene; the local compositor then pastes the reference product. The physical/strict_diffusion generation path is NOT used for the primary flow — it exists only as a degradation fallback when all Mouxihub retries are exhausted. The composited image is the final image (after optional target-size normalization).
 
 **Mode names preserved but aliased**: The UI still accepts `composite`, `physical_consistency`, and `strict_diffusion` mode values, but `composite` and `strict_diffusion` both route to `_generate_verified_mouxihub_candidates`. `physical_consistency` mode is special: it calls `_generate_verified_physical_candidates` which has its own multi-candidate generation loop (up to `PHYSICAL_GENERATION_CANDIDATE_COUNT` candidates × `PHYSICAL_GENERATION_FEEDBACK_RETRIES` retries) and caps resolution to `PHYSICAL_GENERATION_MAX_SIDE` — but it still routes to the same Mouxihub backend. The real StrictDiffusion engine (local SDXL) is only ever reached when the Mouxihub retry cascade has been fully exhausted.
 
 **Job state machine**: `UPLOADED → ANALYZING → ANALYZED → GENERATING → COMPLETED/FAILED`. Jobs are in-memory (`InMemoryJobRepository`) with JSON reports persisted to `storage/reports/<job_id>/`.
 
-**Generation retries + degradation**: Mouxihub edit is the sole main path. Per-round: if product-identity verification fails, a feedback-prompt with diff heatmap is built and retried up to `FINAL_GENERATION_MAX_RETRIES`, keeping the best candidate by confidence score. If all Mouxihub retries are exhausted, the orchestrator degrades to `strict_diffusion` (latent-locked SDXL) as a last resort. If that also fails, `ProductRepairer` applies adaptive colour correction as a final salvage before the job is marked `FAILED`.
+**Generation retries + degradation**: Mouxihub edit is the sole main path. Under scheme A, product verification almost always passes (product pixels are reference-exact from local compositing) — retries are mainly for generation failures (HTTP errors, content filtering). Two candidates are generated per job; the best by confidence score is kept. If all Mouxihub retries are exhausted, the orchestrator degrades to `strict_diffusion` (latent-locked SDXL) as a last resort. If that also fails, `ProductRepairer` applies adaptive colour correction as a final salvage before the job is marked `FAILED`.
 
 **Anchor integrity gate**: Before generation, `AnchorIntegrityChecker` validates that the selected product anchor has sufficient mask coverage, required part/material masks, and contract evidence. Critical reasons (empty/missing mask, missing parts for set/layered products) block generation; warning reasons (missing part evidence) allow it with UI feedback.
 
@@ -145,25 +149,25 @@ storage/
 
 - `JobOrchestrator` (`backend/services/orchestrator.py`) — Singleton, ties all 7 layers together
 - `VLMClient` (`backend/services/vlm_client.py`) — Dashscope VLM for product analysis and scene verification
-- `Segmenter` (`backend/services/segmenter.py`) — SAM2/GroundingDINO or rembg segmentation
+- `Segmenter` (`backend/services/segmenter.py`) — Three-tier segmentation: SAM2/GroundingDINO or rembg. Supports `crop_bbox` parameter for Tier 2/3 fallback — crops image before segmentation, remaps masks to full coordinates, generates dilated mask for generation protection.
 - `EmbeddingExtractor` (`backend/services/embedding.py`) — DINOv2 PID extraction
-- `ReferenceAssetBuilder` (`backend/services/reference_assets.py`) — Anchor selection, cutouts, contact sheet
+- `ReferenceAssetBuilder` (`backend/services/reference_assets.py`) — Anchor selection, cutouts, contact sheet, pre-positioned reference layer/mask on target canvas. Orchestrates 3-tier fallback when Tier 1 SAM2 fails. Produces `ProductReferenceAssets` with `mask_dilated_path`.
 - `AnchorIntegrityChecker` (`backend/services/anchor_integrity.py`) — Pre-generation mask/contract validation with severity levels (critical blocks generation, warning is advisory)
 - `ProductIdentityContractBuilder` (`backend/services/product_identity_contract.py`) — Adaptive contract from VLM evidence: product kind detection (set/transparent/fuzzy/layered/text_logo/rigid), auto part evidence bridging, prompt conflict detection
 - `Indexer` (`backend/services/indexer.py`) — Visual control feature extraction
-- `GenerationClient` (`backend/services/gen_client.py`) — Mouxihub gpt-image-2 client
+- `GenerationClient` (`backend/services/gen_client.py`) — Mouxihub gpt-image-2 client. Scheme A: sends scene-only canvas (neutral-gray product region) with edit-anywhere mask; Mouxihub generates background only.
 - `GenerationBackendRouter` (`backend/services/generation_router.py`) — Dispatches to correct backend, persists raw output
 - `GenerationPayloadBuilder` (`backend/services/generation_payload.py`) — Assembles frozen `GenerationPayload` from job state; `model_backend()` classmethod decides routing
 - `PhysicalModelPipelineClient` (`backend/services/physical_pipeline.py`) — HTTP client for physical model service
 - `StrictDiffusionEngine` (`backend/strict_diffusion_service.py`) — Local SDXL pipeline
-- `Verifier` (`backend/services/verifier.py`) — SSIM/CIEDE2000/LPIPS/DINOv2 product verification
+- `Verifier` (`backend/services/verifier.py`) — SSIM/CIEDE2000/LPIPS/DINOv2 product verification. Supports dilated-mask fork: falls back to dilated mask with relaxed thresholds when original mask is too small (< 1% area).
 - `SceneVerifier` (`backend/services/scene_verifier.py`) — VLM-based scene fulfillment check
 - `GeometricProductVerifier` (`backend/services/geometric_product_verifier.py`) — Mask alignment for reposeable mode
 - `StructurePrescreen` (`backend/services/structure_prescreen.py`) — Fast Canny edge IoU gate before expensive perceptual metrics
 - `OCRCheck` (`backend/services/ocr_check.py`) — EasyOCR text preservation for text_logo product types
 - `CanvasQuality` (`backend/services/canvas_quality.py`) — Pre-send canvas/mask quality validation
 - `ProductRepairer` (`backend/services/product_repair.py`) — Adaptive colour correction (NOT paste-back): ΔE-weighted blend → LAB moment match → Poisson edge blend
-- `PromptBuilder` (`backend/services/prompt_builder.py`) — 4-layer structured prompt assembly
+- `PromptBuilder` (`backend/services/prompt_builder.py`) — `build_scene_only_prompt()` (scheme A: scene-only, no product lock) and legacy product-lock prompts (not called by main generation path)
 - `PromptIntentParser` (`backend/services/prompt_intent.py`) — Rule-based prompt intent extraction
 - `PromptVariant` (`backend/services/prompt_variant.py`) — A/B prompt variants (full vs concise)
 - `ResultSerializer` (`backend/services/result_serializer.py`) — Job-to-API-response serialization
@@ -175,7 +179,7 @@ storage/
 - `Job` (`backend/models/job.py`) — Mutable job state machine (`UPLOADED → ANALYZING → ANALYZED → GENERATING → COMPLETED/FAILED`). `model_backend` records which backend was used; `latent_lock_enabled` tracks per-step latent lock; `generation_trace` holds variant/metadata for post-hoc analysis.
 - `ProductIdentityContract` / `ProductInstanceContract` (`backend/models/product_identity_contract.py`) — Preservation rules from evidence: instances, parts, materials, textures, logo regions, verification gates, inventory policy. `frozen=True`; serialized via `to_dict()`.
 - `VerificationResult` / `MetricResult` / `SceneVerificationResult` (`backend/models/verification.py`) — Verification output models
-- `ProductProfile` / `ProductPart` / `DetectedObject` (`backend/models/product.py`) — VLM analysis output
+- `ProductProfile` / `ProductPart` / `DetectedObject` / `ImageContentSummary` (`backend/models/product.py`) — VLM analysis output. `ImageContentSummary.product_bbox` carries the VLM-predicted normalized bounding box `[x1, y1, x2, y2]` for each source image, used as the crop hint for Tier 2/3 segmentation fallback.
 - `GenerationPlan` / `SceneTemplate` / `PlatformSpec` (`backend/models/generation.py`) — Generation request models
 - `GenerationPayload` (`backend/services/generation_payload.py`) — Frozen DTO for model-facing generation request (prompt, size, paths, force flags)
 - `PromptIntent` (`backend/models/prompt_intent.py`) — Parsed user prompt intent

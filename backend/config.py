@@ -34,6 +34,30 @@ class Settings(BaseSettings):
     # approximations.
     physical_pipeline_required: bool = True
     segmentation_backend: str = "physical"  # "rembg" or "physical"
+    # rembg model for the local/fallback segmentation path. BiRefNet gives much
+    # sharper product cutouts than the legacy u2net; keep u2net as a fallback.
+    rembg_model: str = "birefnet-general"
+    # Product lighting fusion (scheme A compositor + verifier). When false, the
+    # compositor reverts to the legacy flat-fill hard-replace and the verifier
+    # skips lighting normalization. Kill-switch for one-click rollback / A-B.
+    product_lighting_fusion: bool = True
+    # --- Remote best-effort consistency (GPU-free, no paste-back) ---
+    # Canvas mode for the Mouxihub edit call: "protect" shows the real product
+    # under a protect mask (identity carried by the model + prompt, verified,
+    # not pasted); "gray" is the legacy scheme-A gray-placeholder fallback.
+    remote_edit_mode: str = "protect"  # "protect" | "gray"
+    # Feedback-driven retry budget for the remote candidate loop.
+    remote_feedback_retries: int = 2
+    # Scene-coherence soft gate (SceneVerifier). No-op without a dashscope key.
+    scene_gate_enabled: bool = True
+    # Below this product-identity confidence the output is completed but flagged
+    # low-confidence (advise reshoot) rather than failed — GPU-free/no-paste has
+    # no local salvage.
+    identity_advisory_floor: float = 0.3
+    # Targeted paste-back for hard product kinds (text_logo/transparent/set) only.
+    # Off by default; enable only if the milestone-0 mask-fidelity probe shows the
+    # model does not hold those kinds under the protect mask.
+    hard_kind_paste_fallback: bool = False
     control_backend: str = "physical"  # "local" or "physical"
     generation_backend: str = "physical"  # "mouxihub" or "physical"
     physical_pipeline_base_url: str = ""

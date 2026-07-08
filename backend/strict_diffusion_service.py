@@ -124,7 +124,7 @@ async def segment(req: SegmentRequest) -> dict[str, Any]:
     try:
         from rembg import new_session, remove
 
-        session = new_session("u2net")
+        session = new_session(os.getenv("REMBG_MODEL", "birefnet-general"))
         result = remove(
             image,
             session=session,

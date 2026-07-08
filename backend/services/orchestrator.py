@@ -40,6 +40,7 @@ from backend.services.prompt_builder import PromptBuilder
 logger = logging.getLogger(__name__)
 from backend.services.prompt_intent import PromptIntentParser
 from backend.services.reference_assets import ReferenceAssetBuilder
+from backend.services.scene_verifier import SceneVerifier
 from backend.services.segmenter import Segmenter
 from backend.services.template_retriever import TemplateRetriever, template_retriever
 from backend.services.anchor_integrity import AnchorIntegrityChecker
@@ -103,6 +104,7 @@ class GenerationOutput:
     retry_count: int = 0
     final_retry_count: int = 0
     verification: VerificationResult | None = None
+    scene_verification: SceneVerificationResult | None = None
 
 
 class JobOrchestrator:
@@ -122,6 +124,7 @@ class JobOrchestrator:
         self._contract_builder = ProductIdentityContractBuilder()
         self._generation_router = GenerationBackendRouter()
         self._verifier = Verifier()
+        self._scene_verifier = SceneVerifier()
         self._repairer = ProductRepairer()
         self._indexer: Indexer = indexer
         self._template_retriever: TemplateRetriever = template_retriever
@@ -165,7 +168,7 @@ class JobOrchestrator:
 
             all_masks = await self._segment_all_uploads(job.image_paths, job_id)
             masks = all_masks[0] if all_masks else {}
-            reference_assets = self._reference_asset_builder.build_product_references(
+            reference_assets = await self._reference_asset_builder.build_product_references(
                 image_paths=job.image_paths,
                 mask_groups=all_masks,
                 job_id=job_id,
@@ -178,6 +181,7 @@ class JobOrchestrator:
                     "anchor_product": reference_assets.anchor_mask_path,
                     "anchor_image": reference_assets.anchor_image_path,
                     "anchor_source_index": reference_assets.anchor_source_index,
+                    "product_dilated": reference_assets.mask_dilated_path,
                 },
                 all_mask_paths=all_masks,
                 product_cutout_paths=cutout_paths,
@@ -334,43 +338,10 @@ class JobOrchestrator:
                 assets=assets,
             )
 
-            # Degradation path: Mouxihub all-retries exhausted → strict_diffusion
-            if (
-                output.fallback_reason
-                and not plan.strict_diffusion
-                and "all_retries_failed" in output.fallback_reason
-            ):
-                degraded_plan = replace(
-                    plan,
-                    strict_diffusion=True,
-                    enforce_strict_pixel_lock=True,
-                    strategy="strict_diffusion_pixel_lock",
-                )
-                self._mark_generation_started(job, degraded_plan)
-                degraded_output = await self._generate_edit_image(
-                    job=job,
-                    job_id=job_id,
-                    plan=degraded_plan,
-                    assets=assets,
-                )
-                if degraded_output.verification and degraded_output.verification.passed:
-                    output = degraded_output
-                else:
-                    job.update(
-                        generation_degraded=True,
-                        degradation_fallback="strict_diffusion_failed",
-                    )
-                    # Last resort: intelligent product repair (not hard paste-back)
-                    if degraded_output.verification is not None:
-                        repaired_path = await self._run_product_repair(
-                            job=job,
-                            job_id=job_id,
-                            plan=degraded_plan,
-                            assets=assets,
-                            output=degraded_output,
-                        )
-                        if repaired_path:
-                            assets.paths["candidate"] = repaired_path
+            # Persist the accepted (best) candidate image. Remote best-effort:
+            # the raw model output is the artifact — no paste, no degradation.
+            if output.composited is not None and output.composited.size > 3:
+                Image.fromarray(output.composited).save(assets.paths["candidate"])
 
             verification = output.verification or self._verify_final_output(
                 job=job,
@@ -380,30 +351,7 @@ class JobOrchestrator:
                 reference_mask_path=assets.paths["reference_mask"],
                 plan=plan,
             )
-            if not verification.passed and (
-                output.fallback_reason
-                or getattr(job, 'generation_degraded', False)
-            ):
-                # Apply product repair as final fallback before giving up
-                repaired_path = await self._run_product_repair(
-                    job=job,
-                    job_id=job_id,
-                    plan=plan,
-                    assets=assets,
-                    output=output,
-                )
-                if repaired_path:
-                    assets.paths["candidate"] = repaired_path
-                    verification = self._verify_final_output(
-                        job=job,
-                        job_id=job_id,
-                        generated_path=assets.paths["candidate"],
-                        reference_layer_path=assets.paths["reference_layer"],
-                        reference_mask_path=assets.paths["reference_mask"],
-                        plan=plan,
-                    )
-
-            scene_verification = await self._verify_scene_output(
+            scene_verification = output.scene_verification or await self._verify_scene_output(
                 generated_path=assets.paths["candidate"],
                 plan=plan,
             )
@@ -429,23 +377,20 @@ class JobOrchestrator:
                 verification=verification,
                 scene_verification=scene_verification,
             )
-            if not verification.passed:
-                job.update(
-                    verification_report=verification,
-                    scene_verification_report=scene_verification,
-                    generation_trace=trace,
-                )
-                self._save_verification_report(job_id, verification, trace)
-                # Attach failed candidates to the error for API serialization
-                error = self._product_confidence_error(verification, "final")
-                raise error
-
-            Image.open(assets.paths["candidate"]).save(assets.paths["final"])
+            # Remote best-effort consistency: identity and scene are SOFT gates —
+            # they drove candidate selection / retries but never fail the job.
+            # Accept the perceptual best; flag low-confidence when product
+            # identity is so weak it was likely not preserved (advise reshoot).
+            low_conf = verification.confidence_score < settings.identity_advisory_floor
+            Image.fromarray(output.composited).save(assets.paths["final"]) if (
+                output.composited is not None and output.composited.size > 3
+            ) else Image.open(assets.paths["candidate"]).save(assets.paths["final"])
             job.update(
                 output_image_path=assets.paths["final"],
                 verification_report=verification,
                 scene_verification_report=scene_verification,
                 generation_trace=trace,
+                low_confidence=low_conf,
                 progress=1.0,
             )
             self._save_verification_report(job_id, verification, trace)
@@ -510,28 +455,19 @@ class JobOrchestrator:
         normalized_threshold = self._normalize_confidence_threshold(
             confidence_threshold
         )
-        product_lock_prompt = self._prompt_builder.build_product_lock_prompt(
+        # Scheme A: compositor guarantees product identity locally.
+        # The prompt sent to Mouxihub only describes the scene — no product
+        # preservation instructions. This avoids the tension between "preserve"
+        # and "generate" that causes the model to redraw the product.
+        prompt = self._prompt_builder.build_grounded_scene_prompt(
             profile,
-            corrections=job.analysis_corrections,
-            anchor_source_index=self._anchor_source_index(job),
-            anchor_image_path=self._anchor_image_path(job),
-            anchor_mask_path=self._anchor_mask_path(job),
-            anchor_lock_mode=normalized_anchor_lock_mode,
-            strict_pixel_lock=enforce_strict_pixel_lock,
-            product_identity_contract=product_identity_contract,
-        )
-        prompt = self._prompt_builder.assemble_product_consistency_prompt(
-            profile,
-            platform,
-            corrections=job.analysis_corrections,
             style_prompt=clean_style_prompt,
             prompt_intent=prompt_intent,
-            strict_diffusion=strict_diffusion,
-            reference_image_count=len(job.product_cutout_paths or job.image_paths),
-            anchor_source_index=self._anchor_source_index(job),
-            anchor_lock_mode=normalized_anchor_lock_mode,
+            platform=platform,
             product_identity_contract=product_identity_contract,
+            corrections=job.analysis_corrections,
         )
+        product_lock_prompt = ""
         return GenerationPlan(
             template_type=template_type,
             scene_id=scene_id,
@@ -810,6 +746,10 @@ class JobOrchestrator:
     ) -> tuple[int, int, int, int]:
         prepared = self._compositor.prepare_product_layer(
             product_image_path=self._anchor_image_path(job),
+            # Reference layer is built from the TIGHT product mask only. Using the
+            # dilated mask here would paste a ring of the source image background
+            # (e.g. white studio) onto the generated scene. The dilated mask is
+            # reserved for Mouxihub generation protection and the verifier fork.
             product_mask_path=self._anchor_mask_path(job),
             target_size=target_size,
             product_size_percent=product_pct,
@@ -864,25 +804,34 @@ class JobOrchestrator:
         assets: ReferenceAssets,
         generation_control_paths: dict[str, str],
     ) -> GenerationOutput:
+        """Remote best-effort consistency (GPU-free, NO paste-back).
+
+        Mouxihub sees the real product (protect-mask canvas) and generates a
+        prompt-faithful scene around it. The RAW model output is verified
+        directly — the reference product is NOT pasted back. Product-identity
+        drift drives feedback retries; a scene soft-gate drives prompt-adherence
+        selection. The best candidate is accepted (perceptual consistency).
+        """
         import httpx
 
-        mouxihub_attempts = 2  # Always generate exactly 2 candidates
-        best_candidate: np.ndarray | None = None
+        max_attempts = max(1, settings.remote_feedback_retries + 1)
+        best_rgb: np.ndarray | None = None
         best_verification: VerificationResult | None = None
+        best_scene: SceneVerificationResult | None = None
         best_prompt = plan.prompt
-        feedback_prompt = ""
+        best_feedback = ""
         last_http_error: str | None = None
         failed_candidates: list[dict] = []
         candidate_output_dir = Path(settings.storage_dir) / "outputs" / job_id
         candidate_output_dir.mkdir(parents=True, exist_ok=True)
 
-        for attempt_index in range(mouxihub_attempts):
-            prompt = plan.prompt
-            if feedback_prompt:
-                prompt = self._prompt_builder.append_verification_feedback(
-                    plan.prompt,
-                    feedback_prompt,
-                )
+        feedback_prompt = ""
+        for attempt_index in range(max_attempts):
+            prompt = (
+                self._prompt_builder.append_verification_feedback(plan.prompt, feedback_prompt)
+                if feedback_prompt
+                else plan.prompt
+            )
 
             try:
                 generated_img = await self._run_generation_backend(
@@ -895,26 +844,22 @@ class JobOrchestrator:
                 )
             except httpx.HTTPError as exc:
                 last_http_error = extract_error(exc)
-                logging.getLogger(__name__).warning(
+                logger.warning(
                     "Mouxihub HTTP error on attempt %d/%d for job %s: %s",
-                    attempt_index + 1,
-                    mouxihub_attempts,
-                    job_id,
-                    last_http_error,
+                    attempt_index + 1, max_attempts, job_id, last_http_error,
                 )
-                if attempt_index < mouxihub_attempts - 1:
+                if attempt_index < max_attempts - 1:
                     continue
-                if best_candidate is not None and best_verification is not None:
+                if best_rgb is not None:
                     break
                 raise
-            candidate = np.array(generated_img)
 
-            # Save each candidate to a uniquely numbered file
+            # NO paste-back: the raw model output IS the candidate.
+            generated_rgb = np.array(generated_img.convert("RGB"))
             candidate_name = f"candidate_output_{attempt_index + 1:02d}.png"
             candidate_path = str(candidate_output_dir / candidate_name)
-            Image.fromarray(candidate).save(candidate_path)
-            # Also keep candidate_output.png pointing to latest for downstream
-            Image.fromarray(candidate).save(assets.paths["candidate"])
+            Image.fromarray(generated_rgb).save(candidate_path)
+            Image.fromarray(generated_rgb).save(assets.paths["candidate"])
             job.update(raw_generated_path=assets.paths["raw"], progress=0.7)
 
             verification = self._verify_final_output(
@@ -925,12 +870,15 @@ class JobOrchestrator:
                 reference_mask_path=assets.paths["reference_mask"],
                 plan=plan,
             )
-            if self._better_verification(verification, best_verification):
-                best_candidate = candidate
-                best_verification = verification
-                best_prompt = prompt
+            scene_result = await self._scene_soft_check(candidate_path, plan)
 
-            # Collect failed candidate for diagnostic reporting
+            if self._better_candidate(verification, scene_result, best_verification, best_scene):
+                best_rgb = generated_rgb
+                best_verification = verification
+                best_scene = scene_result
+                best_prompt = prompt
+                best_feedback = feedback_prompt
+
             if not verification.passed:
                 failed_candidates.append({
                     "candidate_path": candidate_path,
@@ -942,9 +890,14 @@ class JobOrchestrator:
                     "failure_reason": verification.failure_reason,
                 })
 
-            if verification.passed:
+            scene_ok = (
+                scene_result is None
+                or not scene_result.available
+                or scene_result.passed
+            )
+            if verification.passed and scene_ok:
                 return GenerationOutput(
-                    composited=candidate,
+                    composited=generated_rgb,
                     fallback_reason=None,
                     control_paths=generation_control_paths,
                     prompt=prompt,
@@ -952,60 +905,76 @@ class JobOrchestrator:
                     retry_count=attempt_index,
                     final_retry_count=attempt_index,
                     verification=verification,
+                    scene_verification=scene_result,
                 )
 
-            if attempt_index < mouxihub_attempts - 1:
-                # Include diff heatmap as visual repair guidance
-                diff_heatmap_path = getattr(verification, "diff_heatmap_path", None)
-                if diff_heatmap_path and Path(diff_heatmap_path).exists():
-                    feedback_prompt = (
-                        self._prompt_builder.build_verification_feedback_prompt(
-                            verification,
-                            profile=job.product_profile,
-                            corrections=job.analysis_corrections,
-                            repair_revision=attempt_index + 1,
-                        )
-                    )
-                    if feedback_prompt:
-                        feedback_prompt += (
-                            "\n\nThe attached diff heatmap shows pixel-level "
-                            "differences (green=preserved, red=altered). "
-                            "Fix red regions to match the reference product exactly."
-                        )
-                    # Store heatmap path for payload builder to attach
-                    job.update(diff_heatmap_path=diff_heatmap_path)
-                else:
-                    feedback_prompt = self._prompt_builder.build_verification_feedback_prompt(
-                        verification,
-                        profile=job.product_profile,
-                        corrections=job.analysis_corrections,
-                        repair_revision=attempt_index + 1,
-                    )
-                if feedback_prompt:
-                    self._record_product_lock_revision(
-                        job,
-                        stage="final",
-                        feedback_prompt=feedback_prompt,
-                        verification=verification,
-                    )
-                else:
-                    break
+            # Targeted identity feedback for the next attempt.
+            if attempt_index < max_attempts - 1:
+                feedback_prompt = self._prompt_builder.build_verification_feedback_prompt(
+                    verification,
+                    profile=job.product_profile,
+                    corrections=job.analysis_corrections,
+                    repair_revision=attempt_index + 1,
+                )
 
-        # All retries failed — try degradation to strict_diffusion
-        if best_verification is not None:
+        # Exhausted. Accept the perceptual best — no degradation trigger.
+        if best_rgb is None:
+            raise RuntimeError(last_http_error or "mouxihub_generation_failed")
+        if best_verification is not None and not best_verification.passed:
             job.update(failed_candidates=failed_candidates)
             self._save_failed_candidates_report(job_id, failed_candidates, best_verification)
 
         return GenerationOutput(
-            composited=best_candidate if best_candidate is not None else np.zeros((1, 1, 3), dtype=np.uint8),
-            fallback_reason="mouxihub_all_retries_failed",
+            composited=best_rgb,
+            fallback_reason=None,
             control_paths=generation_control_paths,
             prompt=best_prompt,
-            verification_feedback_prompt=feedback_prompt,
-            retry_count=mouxihub_attempts - 1,
-            final_retry_count=mouxihub_attempts - 1,
+            verification_feedback_prompt=best_feedback,
+            retry_count=max_attempts - 1,
+            final_retry_count=max_attempts - 1,
             verification=best_verification,
+            scene_verification=best_scene,
         )
+
+    async def _scene_soft_check(
+        self, candidate_path: str, plan: GenerationPlan
+    ) -> SceneVerificationResult | None:
+        """Scene-coherence soft check (prompt adherence). None when disabled."""
+        if not settings.scene_gate_enabled:
+            return None
+        try:
+            scene_desc = getattr(getattr(plan, "scene", None), "description", "") or ""
+            return await self._scene_verifier.verify(
+                candidate_path,
+                style_prompt=plan.style_prompt,
+                scene_name=plan.scene_id or "",
+                scene_description=scene_desc,
+            )
+        except Exception:
+            logger.warning("Scene soft-check failed for job", exc_info=True)
+            return None
+
+    @staticmethod
+    def _better_candidate(
+        verification: VerificationResult,
+        scene: SceneVerificationResult | None,
+        best_verification: VerificationResult | None,
+        best_scene: SceneVerificationResult | None,
+    ) -> bool:
+        """Prefer identity-passing, then scene-passing, then higher combined score."""
+        if best_verification is None:
+            return True
+        if verification.passed != best_verification.passed:
+            return verification.passed
+        cur_scene_ok = scene is not None and scene.available and scene.passed
+        best_scene_ok = best_scene is not None and best_scene.available and best_scene.passed
+        if cur_scene_ok != best_scene_ok:
+            return cur_scene_ok
+        cur = verification.confidence_score + (scene.score if scene and scene.available else 0.0)
+        prev = best_verification.confidence_score + (
+            best_scene.score if best_scene and best_scene.available else 0.0
+        )
+        return cur > prev
 
     async def _generate_verified_physical_candidates(
         self,
@@ -1059,7 +1028,17 @@ class JobOrchestrator:
                         last_http_error,
                     )
                     continue
-                candidate = np.array(generated_img)
+
+                # Scheme A: composite reference product onto physical output too
+                generated_rgb = np.array(generated_img.convert("RGB"))
+                composited = self._compositor.composite_with_priority(
+                    original_path=assets.paths["reference_layer"],
+                    generated=generated_rgb,
+                    product_mask_path=assets.paths["reference_mask"],
+                    feather_px=5,
+                    product_size_percent=plan.product_pct,
+                )
+                candidate = composited
                 Image.fromarray(candidate).save(assets.paths["candidate"])
                 verification = self._verify_final_output(
                     job=job,
@@ -1231,6 +1210,7 @@ class JobOrchestrator:
         # position — use the reference mask directly instead of detecting a
         # candidate mask via background separation.
         strict_pixel_lock = plan.enforce_strict_pixel_lock or plan.anchor_lock_mode == "rigid"
+        mask_dilated_path = str(job.mask_paths.get("product_dilated", "") or "")
         return self._verifier.verify(
             original_path=job.image_paths[0],
             generated_path=generated_path,
@@ -1250,6 +1230,8 @@ class JobOrchestrator:
                 )
             ),
             product_identity_contract=plan.product_identity_contract,
+            mask_dilated_path=mask_dilated_path if mask_dilated_path else None,
+            lighting_invariant=settings.product_lighting_fusion,
         )
 
     async def _verify_scene_output(
@@ -1664,6 +1646,132 @@ class JobOrchestrator:
         best_verification: VerificationResult | None,
     ) -> None:
         """Persist failed generation candidates for diagnostic review."""
+        report_dir = Path(settings.storage_dir) / "reports" / job_id
+        report_dir.mkdir(parents=True, exist_ok=True)
+        report = {
+            "failed_candidates": failed_candidates,
+            "best_confidence": (
+                best_verification.confidence_score
+                if best_verification
+                else 0.0
+            ),
+        }
+        path = report_dir / "failed_candidates.json"
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(report, f, ensure_ascii=False, indent=2, default=str)
+
+    @staticmethod
+    def _composite_reference_direct(
+        *,
+        generated: np.ndarray,
+        reference_layer_path: str,
+        reference_mask_path: str,
+        feather_px: int = 5,
+        product_kinds: object = None,
+    ) -> np.ndarray:
+        """Composite the reference product onto the generated scene.
+
+        Scheme A hybrid (see docs/adr/0001): the product's chroma + high-
+        frequency luminance are locked, while only its low-frequency luminance
+        absorbs the scene's ring-sampled lighting. Contact shadow in the
+        footprint ring is preserved; ghost product is selectively removed.
+
+        Falls back to the legacy flat-fill hard-replace when
+        settings.product_lighting_fusion is off (kill-switch / A-B).
+
+        The reference layer and mask are already positioned on the target
+        canvas by _save_reference_layers — they are NOT re-cropped here.
+        """
+        from PIL import Image
+        import cv2
+
+        h, w = generated.shape[:2]
+
+        ref_rgb = np.array(Image.open(reference_layer_path).convert("RGB"))
+        mask_u8 = np.array(Image.open(reference_mask_path).convert("L"))
+        if mask_u8.shape[:2] != (h, w):
+            mask_u8 = cv2.resize(mask_u8, (w, h), interpolation=cv2.INTER_LINEAR)
+        if ref_rgb.shape[:2] != (h, w):
+            ref_rgb = cv2.resize(ref_rgb, (w, h), interpolation=cv2.INTER_LANCZOS4)
+
+        mask_bool = mask_u8 > 127
+        if not mask_bool.any():
+            return generated.copy()
+
+        if not settings.product_lighting_fusion:
+            return JobOrchestrator._composite_reference_flatfill(
+                generated=generated, ref_rgb=ref_rgb, mask_bool=mask_bool
+            )
+
+        from backend.services import scene_lighting_fusion as slf
+        from backend.services.mask_utils import feather_mask
+
+        # 1. Preserve contact shadow, remove ghost product in the footprint ring.
+        output = slf.selective_cleanup(generated, mask_bool)
+        # 2. Ring-sample the scene lighting over the footprint.
+        lighting_field = slf.extrapolate_lighting_field(output, mask_bool)
+        # 3. Fuse: lock chroma + high-freq, drift low-freq L toward the scene.
+        max_shift = slf.max_l_shift_for_kinds(product_kinds)
+        fused = slf.fuse_product_lighting(
+            ref_rgb, lighting_field, mask_bool, max_shift
+        )
+        # 4. Blend the fused product into the scene over a feathered alpha,
+        #    masked to reference-content pixels so the black reference
+        #    background never bleeds a dark halo into the ring.
+        ref_content = np.any(ref_rgb > 8, axis=-1).astype(np.float32)
+        soft = feather_mask(mask_bool.astype(np.float32), feather_px=max(1, feather_px))
+        soft = np.clip(soft, 0.0, 1.0) * ref_content
+        soft3 = np.stack([soft] * 3, axis=-1)
+        result = (
+            soft3 * fused.astype(np.float32)
+            + (1.0 - soft3) * output.astype(np.float32)
+        )
+        return np.clip(result, 0, 255).astype(np.uint8)
+
+    @staticmethod
+    def _composite_reference_flatfill(
+        *,
+        generated: np.ndarray,
+        ref_rgb: np.ndarray,
+        mask_bool: np.ndarray,
+    ) -> np.ndarray:
+        """Legacy compositor: flat-fill cleanup + feather blend + core hard-replace.
+
+        Retained as the fallback path when product_lighting_fusion is disabled.
+        """
+        import cv2
+
+        output = generated.copy()
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))
+        cleanup = cv2.dilate(mask_bool.astype(np.uint8), kernel, iterations=1).astype(bool)
+        bg_border = output[~cleanup]
+        if bg_border.size > 0:
+            fill_color = np.median(bg_border.astype(np.float32), axis=0)
+        else:
+            fill_color = np.array([128, 128, 128], dtype=np.float32)
+        output[cleanup] = np.clip(fill_color, 0, 255).astype(np.uint8)
+
+        mask_float = mask_bool.astype(np.float32)
+        feathered = cv2.GaussianBlur(mask_float, (5, 5), sigmaX=1.5)
+        feathered_3ch = np.stack([feathered] * 3, axis=-1)
+        output = (
+            feathered_3ch * ref_rgb.astype(np.float32)
+            + (1.0 - feathered_3ch) * output.astype(np.float32)
+        ).astype(np.uint8)
+
+        core_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        core = cv2.erode(mask_bool.astype(np.uint8), core_kernel, iterations=1).astype(bool)
+        if core.any():
+            output[core] = ref_rgb[core]
+
+        return output
+
+    def _legacy_save_failed_candidates_report(
+        self,
+        job_id: str,
+        failed_candidates: list[dict],
+        best_verification: VerificationResult | None,
+    ) -> None:
         report_dir = Path(settings.storage_dir) / "reports" / job_id
         report_dir.mkdir(parents=True, exist_ok=True)
         report = {

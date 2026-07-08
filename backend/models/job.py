@@ -81,6 +81,8 @@ class Job:
     failed_candidates: list[dict[str, Any]] = field(default_factory=list)
     generation_degraded: bool = False
     degradation_fallback: str | None = None
+    # Remote best-effort: completed but product consistency is weak (advise reshoot).
+    low_confidence: bool = False
 
     # Cross-validation
     cross_validation_enabled: bool = False

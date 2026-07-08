@@ -72,6 +72,8 @@ class Verifier:
         allow_product_redraw: bool = False,
         enforce_scene_integrity: bool = False,
         product_identity_contract: dict[str, object] | None = None,
+        mask_dilated_path: str | None = None,
+        lighting_invariant: bool = False,
     ) -> VerificationResult:
         """Run full verification suite on product region.
 
@@ -80,6 +82,11 @@ class Verifier:
             generated_path: Path to generated/composited image.
             product_mask_path: Path to product mask PNG.
             job_id: Current job ID for report storage.
+            mask_dilated_path: When set, the dilated mask was used for Mouxihub
+                generation protection. Verification always uses the original
+                (undilated) mask. If the original mask is too small to compute
+                reliable metrics, falls back to the dilated mask with relaxed
+                thresholds (+15%).
 
         Returns:
             VerificationResult with metrics and pass/fail.
@@ -99,18 +106,36 @@ class Verifier:
         original_rgb = cv2.cvtColor(original, cv2.COLOR_BGR2RGB)
         generated = safe_imread(generated_path)
         generated_rgb = cv2.cvtColor(generated, cv2.COLOR_BGR2RGB)
+        h, w = generated_rgb.shape[:2]
         mask = safe_grayread(reference_mask_path or product_mask_path) / 255.0
         mask_bool = mask > 0.5
 
-        # Ensure same size
-        h, w = generated_rgb.shape[:2]
-        if original_rgb.shape[:2] != (h, w):
-            original_rgb = cv2.resize(
-                original_rgb, (w, h), interpolation=cv2.INTER_LANCZOS4
-            )
-        if mask.shape[:2] != (h, w):
-            mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
-            mask_bool = mask > 0.5
+        # Fork: when dilated mask was used for generation, verify on the original
+        # (undilated) mask. If the original mask is too small to compute reliable
+        # metrics (< 1% of image area), fall back to the dilated mask with relaxed
+        # thresholds (all thresholds widened by 15%).
+        mask_relaxed = False
+        if mask_dilated_path and Path(mask_dilated_path).exists():
+            original_mask_area = float(mask_bool.sum())
+            total_area = float(mask_bool.size)
+            if total_area > 0 and original_mask_area / total_area < 0.01:
+                _dilated = safe_grayread(mask_dilated_path) / 255.0
+                if _dilated.shape[:2] != (h, w):
+                    _dilated = cv2.resize(_dilated, (w, h), interpolation=cv2.INTER_LINEAR)
+                mask = _dilated
+                mask_bool = mask > 0.5
+                mask_relaxed = True
+
+        if mask_relaxed:
+            ssim_threshold_raw = 0.95 if strict_pixel_lock else 0.90
+            delta_e_threshold_raw = 2.0 if strict_pixel_lock else 2.5
+            lpips_threshold_raw = 0.05 if strict_pixel_lock else 0.08
+            dino_threshold_raw = 0.92 if strict_pixel_lock else 0.88
+        else:
+            ssim_threshold_raw = 0.98 if strict_pixel_lock else 0.95
+            delta_e_threshold_raw = 1.5 if strict_pixel_lock else 2.0
+            lpips_threshold_raw = 0.03 if strict_pixel_lock else 0.05
+            dino_threshold_raw = 0.95 if strict_pixel_lock else 0.92
 
         geometry: dict[str, object] = {}
         if (
@@ -178,9 +203,21 @@ class Verifier:
         product_mask = mask_bool[y1:y2, x1:x2]
         scoring_mask = self._scoring_mask(product_mask, verification_stage)
 
+        # Lighting-invariant comparison: remove each image's own low-frequency
+        # luminance so metrics measure chroma + high-frequency detail (the locked
+        # identity) and tolerate the low-freq luminance the shell absorbed from
+        # the scene. Raw product_orig/product_gen are kept for the heatmap.
+        if lighting_invariant:
+            from backend.services.scene_lighting_fusion import lighting_normalize_lab
+
+            norm_orig = lighting_normalize_lab(product_orig, product_mask)
+            norm_gen = lighting_normalize_lab(product_gen, product_mask)
+        else:
+            norm_orig, norm_gen = product_orig, product_gen
+
         # Apply mask to focus on product pixels only
-        masked_orig = product_orig.astype(np.float32) * scoring_mask[..., None]
-        masked_gen = product_gen.astype(np.float32) * scoring_mask[..., None]
+        masked_orig = norm_orig.astype(np.float32) * scoring_mask[..., None]
+        masked_gen = norm_gen.astype(np.float32) * scoring_mask[..., None]
 
         metrics: list[MetricResult] = []
         confidence_weights = self._confidence_weights(
@@ -188,10 +225,10 @@ class Verifier:
             allow_product_redraw=allow_product_redraw,
             product_identity_contract=product_identity_contract,
         )
-        ssim_threshold = 0.98 if strict_pixel_lock else 0.95
-        delta_e_threshold = 1.5 if strict_pixel_lock else 2.0
-        lpips_threshold = 0.03 if strict_pixel_lock else 0.05
-        dino_threshold = 0.95 if strict_pixel_lock else 0.92
+        ssim_threshold = ssim_threshold_raw
+        delta_e_threshold = delta_e_threshold_raw
+        lpips_threshold = lpips_threshold_raw
+        dino_threshold = dino_threshold_raw
         pixel_altered_threshold = 0.5 if strict_pixel_lock else 1.0
 
         # 1. SSIM
@@ -354,6 +391,16 @@ class Verifier:
             )
             if ocr_metric is not None:
                 metrics.append(ocr_metric)
+
+        if lighting_invariant and verification_stage == "final":
+            metrics.append(
+                self._lighting_offset_metric(
+                    original_rgb,
+                    generated_rgb,
+                    mask_bool,
+                    product_identity_contract,
+                )
+            )
 
         confidence_score = self._confidence_score(
             metrics,
@@ -738,7 +785,49 @@ class Verifier:
             part_evidence_metric = metric_map.get("part_evidence_contract")
             if part_evidence_metric is not None and part_evidence_metric.available:
                 required.add("part_evidence_contract")
+        # lighting_offset guards against the shell over-darkening past its
+        # per-kind L-shift bound; a hard gate whenever it was computed.
+        lighting_metric = metric_map.get("lighting_offset")
+        if lighting_metric is not None and lighting_metric.available:
+            required.add("lighting_offset")
         return all(metric_map.get(name) and metric_map[name].passed for name in required)
+
+    @staticmethod
+    def _lighting_offset_metric(
+        original_rgb: np.ndarray,
+        generated_rgb: np.ndarray,
+        mask_bool: np.ndarray,
+        product_identity_contract: dict[str, object] | None,
+    ) -> MetricResult:
+        """Guard: the shell's low-frequency L must not drift past the per-kind bound.
+
+        Lighting normalization hides luminance differences from the other
+        metrics, so this measures the raw low-frequency L drift between the
+        reference product and the composited result directly.
+        """
+        from backend.services.scene_lighting_fusion import (
+            low_freq_l_mean,
+            max_l_shift_for_kinds,
+        )
+
+        kinds = (
+            product_identity_contract.get("product_kinds")
+            if isinstance(product_identity_contract, dict)
+            else None
+        )
+        bound = max_l_shift_for_kinds(kinds)
+        ref_l = low_freq_l_mean(original_rgb, mask_bool)
+        gen_l = low_freq_l_mean(generated_rgb, mask_bool)
+        offset = abs(gen_l - ref_l)
+        return MetricResult(
+            name="lighting_offset",
+            value=float(offset),
+            threshold=float(bound),
+            passed=offset <= bound,
+            weight=0.0,
+            available=True,
+            reason="low-frequency L drift of the shell vs reference (per-kind bound)",
+        )
 
     @staticmethod
     def _failure_reason(passed: bool, metrics: list[MetricResult]) -> str:

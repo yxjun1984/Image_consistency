@@ -76,6 +76,7 @@ class ImageContentSummary:
     primary_product_visible: bool = True
     primary_product_view: str = ""
     background_context: str = ""
+    product_bbox: tuple[float, float, float, float] | None = None
 
 
 @dataclass(frozen=True)

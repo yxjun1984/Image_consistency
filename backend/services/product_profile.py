@@ -51,6 +51,20 @@ def _coerce_float(value: object, default: float = 0.0) -> float:
         return default
 
 
+def _parse_bbox(value: object) -> tuple[float, float, float, float] | None:
+    """Parse a normalized product bounding box from VLM output."""
+    if not isinstance(value, list) or len(value) != 4:
+        return None
+    try:
+        x1, y1, x2, y2 = (float(v) for v in value)
+        # Must be in [0, 1] range with x1 < x2 and y1 < y2
+        if not (0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1):
+            return None
+        return (x1, y1, x2, y2)
+    except (TypeError, ValueError):
+        return None
+
+
 def parse_product_profile(vlm_result: dict) -> ProductProfile:
     """Parse raw VLM JSON dict into a validated ProductProfile.
 
@@ -123,6 +137,7 @@ def parse_product_profile(vlm_result: dict) -> ProductProfile:
             primary_product_visible=bool(item.get("primary_product_visible", True)),
             primary_product_view=str(item.get("primary_product_view", "")).strip(),
             background_context=str(item.get("background_context", "")).strip(),
+            product_bbox=_parse_bbox(item.get("product_bbox")),
         )
         for item in vlm_result.get("image_summaries", [])
         if isinstance(item, dict)

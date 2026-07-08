@@ -35,30 +35,73 @@ class Segmenter:
                     'Install CPU support with: pip install "rembg[cpu]"'
                 ) from exc
 
-            self._session = new_session("u2net")
+            self._session = new_session(settings.rembg_model)
         return self._session
 
-    async def segment(self, image_path: str, job_id: str) -> dict[str, str]:
+    async def segment(self, image_path: str, job_id: str, *, crop_bbox: tuple[int, int, int, int] | None = None) -> dict[str, str]:
         """Segment a product image, saving masks to storage.
 
         Args:
             image_path: Absolute path to the input image.
             job_id: Current job ID for storage path.
+            crop_bbox: Optional (x1, y1, x2, y2) in pixel coords. When provided,
+                the image is cropped to this region before segmentation and the
+                resulting masks are remapped back to full-image coordinates.
 
         Returns:
             Dict with product/background masks plus lightweight part/material masks.
+            When crop_bbox is used, includes an extra "mask_dilated_path" key.
         """
         import asyncio
 
+        effective_path = image_path
+        image_offset = (0, 0)
+        full_size: tuple[int, int] | None = None
+        crop_size: tuple[int, int] | None = None
+
+        if crop_bbox is not None:
+            x1, y1, x2, y2 = crop_bbox
+            img = Image.open(image_path).convert("RGB")
+            full_size = img.size  # (width, height)
+            # Clamp bbox to image bounds
+            x1 = max(0, x1)
+            y1 = max(0, y1)
+            x2 = min(full_size[0], x2)
+            y2 = min(full_size[1], y2)
+            if x2 <= x1 or y2 <= y1:
+                raise ValueError(f"Invalid crop_bbox: {crop_bbox}")
+            crop_img = img.crop((x1, y1, x2, y2))
+            crop_size = crop_img.size  # (width, height)
+            mask_dir = Path(settings.storage_dir) / "masks" / job_id
+            mask_dir.mkdir(parents=True, exist_ok=True)
+            cropped_path = str(mask_dir / "cropped_input.png")
+            crop_img.save(cropped_path)
+            effective_path = cropped_path
+            image_offset = (x1, y1)
+
         if settings.segmentation_backend == "physical" or settings.physical_pipeline_required:
-            masks = await self._physical_client.segment(image_path, job_id)
+            masks = await self._physical_client.segment(effective_path, job_id)
             self._validate_physical_masks(masks)
+
+            if crop_bbox is not None and full_size is not None and crop_size is not None:
+                masks = self._remap_masks_to_full(masks, image_path, job_id, image_offset, crop_size)
+
+            # Snap the (full-coordinate) product mask to true image edges.
+            self._apply_edge_refinement(masks, image_path)
+
+            # Dilate mask when using crop_bbox (Tier 2/3 fallback)
+            if crop_bbox is not None:
+                product_mask_path = masks.get("product", "")
+                if product_mask_path:
+                    dilated_path = self._dilate_mask(product_mask_path, mask_dir)
+                    masks["mask_dilated"] = str(dilated_path)
+
             return masks
 
         mask_dir = Path(settings.storage_dir) / "masks" / job_id
         mask_dir.mkdir(parents=True, exist_ok=True)
 
-        img = Image.open(image_path).convert("RGB")
+        img = Image.open(effective_path).convert("RGB")
         img_np = np.array(img)
 
         # Run rembg in a thread to avoid blocking the event loop
@@ -76,12 +119,159 @@ class Segmenter:
         part_paths = self._save_part_masks(mask_np, mask_dir)
         material_paths = self._save_material_masks(img_np, mask_np, mask_dir)
 
-        return {
+        result = {
             "product": mask_path,
             "background": bg_path,
             "parts": part_paths,
             "materials": material_paths,
         }
+
+        if crop_bbox is not None and full_size is not None:
+            result = self._remap_masks_to_full(result, image_path, job_id, image_offset, (crop_bbox[2] - crop_bbox[0], crop_bbox[3] - crop_bbox[1]))
+
+        # Snap the (full-coordinate) product mask to true image edges.
+        self._apply_edge_refinement(result, image_path)
+
+        if crop_bbox is not None and result.get("product"):
+            dilated = self._dilate_mask(str(result["product"]), mask_dir)
+            result["mask_dilated"] = str(dilated)
+
+        return result
+
+    def _apply_edge_refinement(self, masks: dict, image_path: str) -> None:
+        """Refine the product mask boundary toward true image edges, in place.
+
+        Applies to both the physical and rembg backends. Fully guarded — a
+        failure or a low-confidence refine leaves the original mask untouched
+        (see mask_refine.refine_to_edges), so segmentation is never degraded.
+        """
+        import logging
+
+        product_path = masks.get("product")
+        if not product_path or not Path(str(product_path)).exists():
+            return
+        try:
+            import cv2
+
+            from backend.services.mask_refine import refine_to_edges
+
+            img = np.array(Image.open(image_path).convert("RGB"))
+            coarse = np.array(Image.open(str(product_path)).convert("L"))
+            if coarse.shape[:2] != img.shape[:2]:
+                coarse = cv2.resize(
+                    coarse, (img.shape[1], img.shape[0]),
+                    interpolation=cv2.INTER_LINEAR,
+                )
+            refined = refine_to_edges(img, coarse > 127)
+            Image.fromarray(
+                (np.clip(refined, 0.0, 1.0) * 255).astype(np.uint8)
+            ).save(str(product_path))
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Edge refinement skipped for %s", product_path, exc_info=True
+            )
+
+    @staticmethod
+    def _remap_masks_to_full(
+        masks: dict[str, object],
+        original_image_path: str,
+        job_id: str,
+        offset: tuple[int, int],
+        crop_size: tuple[int, int],
+    ) -> dict[str, str]:
+        """Remap masks from cropped coordinates back to full-image coordinates.
+
+        Saves new mask files for product, background, parts, and materials with
+        the crop region placed at the correct offset in a full-size canvas.
+        """
+        import cv2
+
+        full_img = np.array(Image.open(original_image_path).convert("RGB"))
+        full_h, full_w = full_img.shape[:2]
+        ox, oy = offset
+        crop_w, crop_h = crop_size
+
+        mask_dir = Path(settings.storage_dir) / "masks" / job_id
+        remapped: dict[str, str] = {}
+
+        def _remap_single(mask_path: str | None, name: str) -> str | None:
+            if not mask_path or not Path(mask_path).exists():
+                return None
+            mask = np.array(Image.open(mask_path).convert("L"))
+            # Resize to crop size if needed (in case segmenter changed resolution)
+            if mask.shape[0] != crop_h or mask.shape[1] != crop_w:
+                mask = cv2.resize(mask, (crop_w, crop_h), interpolation=cv2.INTER_NEAREST)
+            full_mask = np.zeros((full_h, full_w), dtype=np.uint8)
+            full_mask[oy:oy + crop_h, ox:ox + crop_w] = mask
+            out_path = str(mask_dir / f"{name}_full.png")
+            Image.fromarray(full_mask).save(out_path)
+            return out_path
+
+        product = _remap_single(str(masks.get("product", "")), "product_mask")
+        if product:
+            remapped["product"] = product
+        background = _remap_single(str(masks.get("background", "")), "background_mask")
+        if background:
+            remapped["background"] = background
+
+        parts = masks.get("parts")
+        if isinstance(parts, dict):
+            part_remapped: dict[str, str] = {}
+            for name, path in parts.items():
+                rp = _remap_single(str(path), f"part_{name}")
+                if rp:
+                    part_remapped[str(name)] = rp
+            if part_remapped:
+                remapped["parts"] = part_remapped  # type: ignore[assignment]
+
+        materials = masks.get("materials")
+        if isinstance(materials, dict):
+            mat_remapped: dict[str, str] = {}
+            for name, path in materials.items():
+                rp = _remap_single(str(path), f"material_{name}")
+                if rp:
+                    mat_remapped[str(name)] = rp
+            if mat_remapped:
+                remapped["materials"] = mat_remapped  # type: ignore[assignment]
+
+        return remapped
+
+    @staticmethod
+    def _dilate_mask(mask_path: str, output_dir: Path) -> Path:
+        """Dilate mask outward by ~5% of the image's short side, with soft edge.
+
+        Uses an elliptical structuring element for dilation followed by Gaussian
+        blur for a soft transition at the expanded boundary. The original mask
+        interior is kept intact (hard > 0.5 threshold preserved).
+        """
+        import cv2
+
+        mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+        if mask is None or mask.size == 0:
+            return Path(mask_path)
+
+        h, w = mask.shape[:2]
+        short_side = min(h, w)
+        dilate_px = max(3, int(short_side * 0.05))
+        blur_px = max(2, dilate_px // 2)
+        if blur_px % 2 == 0:
+            blur_px += 1  # Gaussian blur kernel must be odd
+
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_px * 2 + 1, dilate_px * 2 + 1))
+        dilated = cv2.dilate(mask, kernel, iterations=1)
+
+        # Gaussian blur for soft edge transition
+        dilated_float = dilated.astype(np.float32)
+        blurred = cv2.GaussianBlur(dilated_float, (blur_px, blur_px), 0)
+
+        # Hard threshold inside original mask boundary so product pixels stay fully protected
+        original_bool = mask > 127
+        blurred[original_bool] = 255.0
+
+        result = np.clip(blurred, 0, 255).astype(np.uint8)
+        out_path = output_dir / "product_mask_dilated.png"
+        cv2.imwrite(str(out_path), result)
+        return out_path
 
     @staticmethod
     def _validate_physical_masks(masks: dict) -> None:
@@ -101,7 +291,13 @@ class Segmenter:
             )
 
     def _predict_mask(self, img_np: np.ndarray) -> np.ndarray:
-        """Run rembg inference and return binary mask."""
+        """Run rembg inference and return the soft alpha matte (0..1).
+
+        The alpha-matting result carries an accurate soft edge for reflective /
+        fuzzy / hair boundaries. Previously this was re-binarized at > 0.5,
+        discarding that edge; keeping the soft matte preserves it for the
+        compositor's blend and for GrabCut edge refinement.
+        """
         session = self._get_session()
         from rembg import remove
 
@@ -114,8 +310,8 @@ class Segmenter:
             alpha_matting_background_threshold=10,
             alpha_matting_erode_size=10,
         )
-        mask = np.array(result.convert("L")) / 255.0
-        return (mask > 0.5).astype(np.float32)
+        mask = np.array(result.convert("L")).astype(np.float32) / 255.0
+        return np.clip(mask, 0.0, 1.0)
 
     def _save_part_masks(self, mask_np: np.ndarray, mask_dir: Path) -> dict[str, str]:
         """Save connected-component part masks as a SAM2/Grounding-DINO stand-in.

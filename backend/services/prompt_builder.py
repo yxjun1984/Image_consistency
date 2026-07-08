@@ -359,6 +359,130 @@ class PromptBuilder:
             ]
         )
 
+    def build_grounded_scene_prompt(
+        self,
+        profile: ProductProfile,
+        *,
+        style_prompt: str = "",
+        prompt_intent: PromptIntent | None = None,
+        platform: PlatformSpec | None = None,
+        product_identity_contract: dict[str, object] | None = None,
+        corrections: dict[str, Any] | None = None,
+    ) -> str:
+        """Scene prompt + always-on, per-kind product identity lock.
+
+        Because the pipeline no longer pastes the reference product back, the
+        prompt carries half the identity burden. On top of the scene description
+        it injects exact colours, materials, textures, silhouette, and verbatim
+        logo/label text, plus per-kind emphasis and negative constraints, so the
+        remote model has concrete preservation targets.
+        """
+        scene = self.build_scene_only_prompt(
+            profile,
+            style_prompt=style_prompt,
+            prompt_intent=prompt_intent,
+            platform=platform,
+        )
+        identity = self._build_identity_lock_block(
+            profile, product_identity_contract, corrections
+        )
+        return f"{scene}\n\n{identity}" if identity else scene
+
+    def _build_identity_lock_block(
+        self,
+        profile: ProductProfile | None,
+        product_identity_contract: dict[str, object] | None,
+        corrections: dict[str, Any] | None,
+    ) -> str:
+        if profile is not None:
+            profile = self.apply_corrections(profile, corrections)
+        vf = profile.visual_features if profile else None
+
+        lines = [
+            "# PRODUCT IDENTITY LOCK (preserve exactly)",
+            "The product already on the canvas is the exact item to keep. Do NOT "
+            "redraw, recolour, reshape, restyle, add, remove, or duplicate any "
+            "product feature.",
+        ]
+        if vf and vf.dominant_colors:
+            lines.append(
+                "- Exact colours: "
+                + self._join_prompt_items(
+                    f"{c.hex} on {c.region}" for c in vf.dominant_colors
+                )
+                + ". Keep every region's hex unchanged."
+            )
+        if vf and vf.materials:
+            lines.append(
+                "- Materials: "
+                + self._join_prompt_items(
+                    f"{m.type} ({m.region})" for m in vf.materials
+                )
+                + "."
+            )
+        if vf and vf.textures_and_patterns:
+            lines.append(
+                "- Textures: "
+                + self._join_prompt_items(
+                    f"{t.type} ({t.region})" for t in vf.textures_and_patterns
+                )
+                + "."
+            )
+        if vf:
+            lines.append(
+                "- Silhouette: "
+                + self._prompt_value(
+                    vf.shape_descriptors.silhouette, fallback="as shown"
+                )
+                + "; proportions: "
+                + self._prompt_value(
+                    vf.shape_descriptors.key_proportions, fallback="as shown"
+                )
+                + "."
+            )
+
+        # Verbatim logo/label text — the thing the model most easily mangles.
+        logo_texts: list[str] = []
+        if vf and vf.logos_and_markings:
+            logo_texts.extend(
+                str(l.content).strip()
+                for l in vf.logos_and_markings
+                if str(getattr(l, "content", "")).strip()
+            )
+        if isinstance(product_identity_contract, dict):
+            for t in product_identity_contract.get("logo_text_regions", []) or []:
+                if isinstance(t, str) and t.strip():
+                    logo_texts.append(t.strip())
+        if logo_texts:
+            joined = "; ".join(f'"{t}"' for t in dict.fromkeys(logo_texts))
+            lines.append(
+                f"- Text/labels read EXACTLY: {joined}. Reproduce them "
+                "character-for-character; do not alter, translate, or restyle any text."
+            )
+
+        # Per-kind emphasis.
+        kind_notes = {
+            "transparent": "Preserve transparency, refraction, and reflections exactly; the product is see-through.",
+            "text_logo": "This is a text/logo product — text fidelity is the top priority; keep every glyph identical.",
+            "set": "This is a SET/kit — keep the exact same item count and arrangement; do not add, drop, or merge items.",
+            "layered": "Preserve every part and its layout/topology; do not rearrange or omit parts.",
+            "fuzzy": "Preserve soft fuzzy edges and fibre texture; do not harden or smooth the outline.",
+            "rigid": "Preserve the rigid silhouette, edges, and highlights.",
+        }
+        kinds = []
+        if isinstance(product_identity_contract, dict):
+            kinds = [str(k) for k in (product_identity_contract.get("product_kinds") or [])]
+        for k in dict.fromkeys(kinds):
+            if k in kind_notes:
+                lines.append(f"- {kind_notes[k]}")
+
+        lines.append(
+            "- Negative: no altered text, no changed colours, no extra/duplicate/"
+            "missing product parts, no restyling of the product."
+        )
+        # Only meaningful if we injected at least one concrete attribute line.
+        return "\n".join(lines) if len(lines) > 3 else ""
+
     def build_verification_feedback_prompt(
         self,
         verification: VerificationResult | None,
@@ -366,6 +490,168 @@ class PromptBuilder:
         corrections: dict[str, Any] | None = None,
         repair_revision: int = 1,
     ) -> str:
+        """Turn failed verification metrics into precise, attribute-driven repair instructions.
+
+        Instead of generic "fix color / fix geometry" messages, this builds exact
+        attribute descriptions from the VLM analysis so the model has concrete targets.
+        Delta E failure → list exact hex colors. SSIM failure → describe silhouette
+        with precision. DINO failure → list materials/textures/logos.
+        """
+        if verification is None:
+            return ""
+
+        if profile is not None:
+            profile = self.apply_corrections(profile, corrections)
+
+        metric_map = {metric.name: metric for metric in verification.metrics}
+        feedback: list[str] = []
+
+        # Collect all exactly-failed dimensions
+        failed_dims: list[str] = []
+        for name, label in [("delta_e", "color"), ("ssim", "structure"), ("dino_similarity", "identity")]:
+            m = metric_map.get(name)
+            if m is not None and not m.passed:
+                failed_dims.append(label)
+
+        # Build precise attribute descriptions
+        if "color" in failed_dims:
+            hex_parts = self._join_prompt_items(
+                f"{c.hex} on {c.region}"
+                for c in profile.visual_features.dominant_colors
+            ) if profile else ""
+            feedback.append(
+                f"COLOR RESTORE: Product colors are {hex_parts or 'as shown in reference'}. "
+                "Every region must match its exact hex color. Do not shift hue, "
+                "saturation, or brightness. Scene lighting must not bleed into product colors."
+            )
+
+        if "structure" in failed_dims:
+            feedback.append(
+                f"SILHOUETTE LOCK: Product silhouette is {self._prompt_value(profile.visual_features.shape_descriptors.silhouette, fallback='as shown in reference') if profile else 'as shown in reference'}. "
+                f"Proportions: {self._prompt_value(profile.visual_features.shape_descriptors.key_proportions, fallback='as shown in reference') if profile else 'as shown in reference'}. "
+                f"Parts: {self._join_prompt_items(profile.visual_features.shape_descriptors.distinctive_elements) if profile else 'as shown in reference'}. "
+                "Preserve exact edge contour and part layout."
+            )
+
+        if "identity" in failed_dims:
+            mat_text = self._join_prompt_items(
+                f"{m.type} ({m.region})" for m in profile.visual_features.materials
+            ) if profile else "as shown in reference"
+            tex_text = self._join_prompt_items(
+                f"{t.type} ({t.region})" for t in profile.visual_features.textures_and_patterns
+            ) if profile else "as shown in reference"
+            logo_text = self._join_prompt_items(
+                f"{l.content} ({l.position})" for l in profile.visual_features.logos_and_markings
+            ) if profile else "as shown in reference"
+            feedback.append(
+                f"IDENTITY RESTORE: Materials: {mat_text}. "
+                f"Textures: {tex_text}. "
+                f"Logos/Markings: {logo_text}. "
+                "Keep the exact same physical product instance; do not substitute, "
+                "redesign, or invent product features."
+            )
+
+        if not feedback:
+            return ""
+
+        conv_val = 0
+        if verification.confidence_score < 1.0:
+            conv_val = int(round((verification.confidence_score + 0.05) * 100))
+
+        lines = [
+            "# TARGETED PRODUCT FIX",
+            f"Repair revision {repair_revision}: the previous output scored {verification.confidence_score:.3f}",
+            f"(threshold {verification.confidence_threshold:.3f}). The product needs to reach {conv_val}% convergence.",
+            "Fix the following exact dimensions before generating the scene:",
+        ]
+        lines.extend(f"- {item}" for item in feedback)
+        return "\n".join(lines)
+
+    @staticmethod
+    def build_scene_only_prompt(
+        profile: ProductProfile,
+        *,
+        style_prompt: str = "",
+        prompt_intent: PromptIntent | None = None,
+        platform: PlatformSpec | None = None,
+    ) -> str:
+        """Build a scene-only prompt for background generation.
+
+        Scheme A: product identity is guaranteed by local compositing.
+        Mouxihub only needs to generate a realistic scene/background that
+        will surround the composited product. No product preservation
+        instructions — the model is free to paint the scene.
+
+        The prompt describes:
+        1. Scene context from the user's style prompt
+        2. Resolution / composition constraints
+        3. Negative constraints (no watermarks, UI, etc.)
+        4. Quality constraints (natural lighting, realistic textures)
+        """
+        from backend.services.prompt_intent import PromptIntentParser
+
+        intent = prompt_intent or PromptIntentParser.parse(style_prompt)
+        profile = PromptBuilder.apply_corrections(profile, None)
+
+        scene_desc = style_prompt.strip() or (
+            "Create a natural, commercially usable product scene with "
+            "suitable lighting, context, and composition."
+        )
+
+        resolution = platform.resolution if platform else "1024x1024"
+        ratio = platform.aspect_ratio if platform else "1:1"
+
+        # Extract subjects/actions from intent for scene guidance
+        subjects_text = ", ".join(intent.subjects) if intent.subjects else ""
+        actions_text = ", ".join(intent.actions) if intent.actions else ""
+        setting_text = intent.setting or ""
+        intent_context = ""
+        if subjects_text or actions_text or setting_text:
+            parts = []
+            if subjects_text:
+                parts.append(f"Include: {subjects_text}")
+            if actions_text:
+                parts.append(f"Action: {actions_text}")
+            if setting_text:
+                parts.append(f"Setting: {setting_text}")
+            intent_context = ". ".join(parts) + "."
+
+        return "\n".join(
+            [
+                "# SCENE GENERATION",
+                "Generate a realistic, prompt-faithful commercial product scene. The "
+                "real product is already present on the canvas — build a scene that "
+                "plausibly hosts it (surface, contact, lighting, perspective) while "
+                "keeping the product itself completely unchanged.",
+                "",
+                "# SCENE DESCRIPTION",
+                scene_desc,
+                intent_context,
+                "",
+                "# CONTEXT",
+                f"The product is a {profile.product_type}"
+                + (f" / {profile.sub_category}" if profile.sub_category else "")
+                + ". Use this only to understand what kind of environment, "
+                "lighting, and props would be appropriate.",
+                "",
+                "# COMPOSITION",
+                f"- Output resolution: {resolution}",
+                f"- Aspect ratio: {ratio}",
+                "- Generate a complete scene — fill the entire image area naturally",
+                "- Lighting: natural and consistent across the scene",
+                "- Shadows: ambient occlusion, contact shadows where objects meet surfaces",
+                "- Perspective: consistent throughout the scene",
+                "- Colors: harmonious palette that would complement the product",
+                "",
+                "# NEGATIVE CONSTRAINTS",
+                "- No watermarks, text overlays, UI elements, or captions",
+                "- No comparison grids, collages, or multi-panel layouts",
+                "- No blank/white void areas — fill the entire background",
+                "- No duplicate or floating objects",
+                "- ugly, low quality, blurry, harsh lighting, overexposed",
+                "- busy background with distracting elements",
+            ]
+        )
         """Turn failed verification metrics into precise, attribute-driven repair instructions.
 
         Instead of generic "fix color / fix geometry" messages, this builds exact
